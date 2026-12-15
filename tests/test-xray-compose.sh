@@ -9,23 +9,26 @@ for script in remnanode.sh remnanode-xray-update.sh; do
     eval "$(sed -n '/^# BEGIN XRAY SOURCE/,/^# END XRAY SOURCE/p' "$ROOT/$script")"
     declare -f xray_edit_compose >/dev/null || { echo 'FAIL: service-scoped Compose editor missing'; exit 1; }
     cat > "$COMPOSE_FILE" <<'YAML'
-services:
+services: # stack
   sidecar:
     image: example/sidecar
     volumes:
       - ./geoip.dat:/data/geoip.dat
-  remnanode:
+  remnanode: # node
     image: remnawave/node:latest
+    environment:
+      - XRAY=/usr/local/bin/xray
     restart: unless-stopped
 YAML
     xray_edit_compose install
-    [ "$(grep -c '/usr/local/bin/xray' "$COMPOSE_FILE")" -eq 1 ]
+    [ "$(grep -c ':/usr/local/bin/xray' "$COMPOSE_FILE")" -eq 1 ]
     grep -q './geoip.dat:/data/geoip.dat' "$COMPOSE_FILE"
     xray_edit_compose install
-    [ "$(grep -c '/usr/local/bin/xray' "$COMPOSE_FILE")" -eq 1 ]
+    [ "$(grep -c ':/usr/local/bin/xray' "$COMPOSE_FILE")" -eq 1 ]
     echo "PASS: $script inserts one mount regardless of restart policy and preserves other services"
     xray_edit_compose builtin
-    ! grep -q '/usr/local/bin/xray' "$COMPOSE_FILE"
+    ! grep -q ':/usr/local/bin/xray' "$COMPOSE_FILE"
+    grep -q 'XRAY=/usr/local/bin/xray' "$COMPOSE_FILE"
     grep -q './geoip.dat:/data/geoip.dat' "$COMPOSE_FILE"
     echo "PASS: $script builtin restore only removes mounts from the node service"
     cat > "$COMPOSE_FILE" <<'YAML'
@@ -38,7 +41,7 @@ services:
       - /old/core:/usr/local/bin/xray:ro
 YAML
     xray_edit_compose install
-    [ "$(grep -c '/usr/local/bin/xray' "$COMPOSE_FILE")" -eq 1 ]
+    [ "$(grep -c ':/usr/local/bin/xray' "$COMPOSE_FILE")" -eq 1 ]
     grep -q './logs:/var/log/node' "$COMPOSE_FILE"
     echo "PASS: $script supports custom service names and replaces old mounts"
     for kind in flow long ambiguous quoted anchored; do

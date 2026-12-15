@@ -220,7 +220,7 @@ report_nginx_version() { :; }
 check_for_updates_silent() { :; }
 print_menu_ssl_line() { return 0; }
 docker() { [ "$*" != 'compose ps --format {{.State}}' ] || echo running; }
-SCRIPT_VERSION=test BLUE='' RED=''
+SCRIPT_VERSION=test WEB_SERVER_EXPLICIT=false BLUE='' RED=''
 (main_menu <<< 0) > "$sandbox/menu" 2>&1
 grep -q '15).*Cloudflare DNS-01' "$sandbox/menu"
 grep -q 'DNS-01:.*Cloudflare' "$sandbox/menu"

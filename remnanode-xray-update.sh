@@ -1,5 +1,5 @@
 #!/bin/bash
-# Version: 1.0.0-jm.3
+# Version: 1.1.0-jm.1
 set -e
 # RemnaNode Xray-core Updater
 # Created by DigneZzZ
@@ -21,6 +21,10 @@ CYAN='\033[0;36m'
 WHITE='\033[1;37m'
 GRAY='\033[0;37m'
 NC='\033[0m'
+
+DATA_DIR="/var/lib/remnanode"
+XRAY_FILE="$DATA_DIR/xray"
+XRAY_INSTALLED_VERSION=""
 
 # Colored output function
 
@@ -66,42 +70,65 @@ identify_the_operating_system_and_architecture() {
     fi
 }
 
-# Find RemnaNode directory
+# Find RemnaNode directory. Only a directory whose docker-compose.yml runs the
+# remnawave/node image is accepted, so the panel's /opt/remnawave (or any other
+# *remna* project) is never edited by mistake. REMNANODE_DIR may be preset.
 find_remnanode_directory() {
+    if [ -n "$REMNANODE_DIR" ]; then
+        if is_node_compose_file "$REMNANODE_DIR/docker-compose.yml"; then
+            colorized_echo green "Using RemnaNode directory: $REMNANODE_DIR"
+            return 0
+        fi
+        colorized_echo red "$REMNANODE_DIR/docker-compose.yml does not use the remnawave/node image"
+        exit 1
+    fi
+
     local possible_paths=(
         "/opt/remnanode"
         "/opt/remna"
         "/var/lib/remnanode"
         "/var/lib/remna"
     )
-    
+
     colorized_echo blue "Searching for RemnaNode directory..."
-    
+
+    local path
     for path in "${possible_paths[@]}"; do
-        if [ -d "$path" ] && [ -f "$path/docker-compose.yml" ]; then
+        if is_node_compose_file "$path/docker-compose.yml"; then
             REMNANODE_DIR="$path"
             colorized_echo green "Found RemnaNode directory: $REMNANODE_DIR"
             return 0
         fi
     done
-    
-    local found_dirs=$(find / -type d -name "*remna*" -exec test -f "{}/docker-compose.yml" \; -print 2>/dev/null)
-    
-    if [ -n "$found_dirs" ]; then
-        local first_dir=$(echo "$found_dirs" | head -1)
-        REMNANODE_DIR="$first_dir"
-        colorized_echo green "Found RemnaNode directory: $REMNANODE_DIR"
-        return 0
+
+    local found_dir=""
+    while IFS= read -r path; do
+        if is_node_compose_file "$path/docker-compose.yml"; then
+            found_dir="$path"
+            break
+        fi
+    done < <(find / -maxdepth 4 -type d -name "*remna*" -not -path "/proc/*" 2>/dev/null)
+
+    if [ -n "$found_dir" ]; then
+        colorized_echo yellow "Found a RemnaNode installation at: $found_dir"
+        read -p "Use this directory? (y/n): " -r confirm_dir
+        if [[ $confirm_dir =~ ^[Yy]$ ]]; then
+            REMNANODE_DIR="$found_dir"
+            return 0
+        fi
+        colorized_echo yellow "Run again with REMNANODE_DIR=/path/to/node to choose the directory."
+        exit 1
     fi
-    
+
     colorized_echo red "RemnaNode directory not found!"
-    colorized_echo yellow "Make sure RemnaNode is installed and contains docker-compose.yml file"
+    colorized_echo yellow "Make sure RemnaNode is installed and its docker-compose.yml uses the remnawave/node image"
+    colorized_echo yellow "or set REMNANODE_DIR=/path/to/node"
     exit 1
 }
 
 # Get current Xray version
 get_current_xray_core_version() {
-    local xray_file="/var/lib/remnanode/xray"
+    local xray_file="$XRAY_FILE"
     if [ -f "$xray_file" ]; then
         if version_output=$("$xray_file" -version 2>/dev/null); then
             version=$(echo "$version_output" | head -n1 | awk '{print $2}')
@@ -249,15 +276,15 @@ xray_edit_compose() {
             for (i=1; i<=NR; i++) {
                 line=lines[i]
                 if (line ~ /\t|\r/) fail("tabs or CRLF are unsupported")
-                if (line ~ /^services:[ ]*$/) { services=1; continue }
+                if (line ~ /^services:[ ]*(#.*)?$/) { services=1; continue }
                 if (!services) continue
                 if (line ~ /^[^ #]/) { if (current) ends[current]=i-1; break }
                 if (!level && line !~ /^[ ]*(#.*)?$/) {
-                    if (line !~ /^ +[A-Za-z0-9_-]+:[ ]*$/) fail("unsupported service declaration")
+                    if (line !~ /^ +[A-Za-z0-9_.-]+:[ ]*(#.*)?$/) fail("unsupported service declaration")
                     level=indent(line)
                 }
-                if (level && indent(line)==level && line !~ /^[ ]*(#.*)?$/ && line !~ /^ +[A-Za-z0-9_-]+:[ ]*$/) fail("unsupported service declaration")
-                if (level && indent(line)==level && line ~ /^ +[A-Za-z0-9_-]+:[ ]*$/) {
+                if (level && indent(line)==level && line !~ /^[ ]*(#.*)?$/ && line !~ /^ +[A-Za-z0-9_.-]+:[ ]*(#.*)?$/) fail("unsupported service declaration")
+                if (level && indent(line)==level && line ~ /^ +[A-Za-z0-9_.-]+:[ ]*(#.*)?$/) {
                     if (current) ends[current]=i-1
                     current++; starts[current]=i; ends[current]=NR
                 } else if (current) {
@@ -288,10 +315,11 @@ xray_edit_compose() {
                     kept[++count]=entry; items++
                 }
             }
-            insertion=vs ? vs : start+1
+            insertion=vs ? vs : end+1
             for (i=1; i<=NR+1; i++) {
                 if (i==insertion) {
-                    if (mode=="install" || items) print spaces "volumes:"
+                    if (mode=="install" || items) print (vs ? lines[vs] : spaces "volumes:")
+                    else if (vs) print spaces "# volumes:"
                     for (j=1; j<=count; j++) print kept[j]
                     if (mode=="install") {
                         print spaces "  - " data "/xray:/usr/local/bin/xray"
@@ -365,14 +393,34 @@ xray_transaction() (
 )
 
 xray_install_release() {
-    local version="$1" file
+    local version="$1" file url status digest expected actual
     xray_valid_tag "$version" || return 1
     case "$XRAY_REPO" in XTLS/Xray-core|Jolymmiles/Xray-core) ;; *) return 1 ;; esac
     XRAY_STAGE=$(mktemp -d "$DATA_DIR/.xray-stage.XXXXXX") || return 1
     echo "Downloading $XRAY_REPO $version ($ARCH)"
+    url="https://github.com/$XRAY_REPO/releases/download/$version/Xray-linux-$ARCH.zip"
     curl -fL --connect-timeout 15 --max-time 300 --retry 2 \
-        "https://github.com/$XRAY_REPO/releases/download/$version/Xray-linux-$ARCH.zip" \
-        -o "$XRAY_STAGE/release.zip" || return 1
+        "$url" -o "$XRAY_STAGE/release.zip" || return 1
+    digest="$XRAY_STAGE/release.dgst"
+    if status=$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 \
+        -o "$digest" -w '%{http_code}' "$url.dgst"); then
+        expected=$(sed -n 's/^SHA2-256=[[:space:]]*\([[:xdigit:]]\{64\}\)[[:space:]]*$/\1/p' "$digest" | head -n1 | tr 'A-F' 'a-f')
+        if [ -z "$expected" ]; then
+            echo 'Release digest contains no SHA2-256 checksum' >&2
+            return 1
+        fi
+        actual=$(sha256sum "$XRAY_STAGE/release.zip") || return 1
+        if [ "$(printf '%s\n' "$actual" | cut -d ' ' -f1)" != "$expected" ]; then
+            echo 'SHA-256 mismatch for the Xray release archive' >&2
+            return 1
+        fi
+        echo 'Xray release checksum verified'
+    elif [ "$status" = 404 ]; then
+        echo 'No release digest is available; archive integrity not verified' >&2
+    else
+        echo 'Could not download the Xray release digest' >&2
+        return 1
+    fi
     # Extract only known members; archive paths and symlinks never reach DATA_DIR.
     unzip -p "$XRAY_STAGE/release.zip" xray > "$XRAY_STAGE/xray" || return 1
     [ -s "$XRAY_STAGE/xray" ] || return 1
@@ -392,6 +440,7 @@ xray_install_release() {
             mv -fT "$XRAY_STAGE/$file" "$DATA_DIR/$file" || return 1
         fi
     done
+    "$DATA_DIR/xray" -version || return 1
     printf '%s\n' "$XRAY_REPO" > "$DATA_DIR/xray-source" || return 1
     printf '%s\n' "$version" > "$DATA_DIR/xray-version" || return 1
 }
@@ -449,7 +498,7 @@ fetch_versions() {
             if [ -n "$current_version" ] && [ $count -lt $max_count ]; then
                 versions+=("$current_version")
                 prereleases+=("$is_prerelease")
-                ((count++)) || true
+                count=$((count + 1))
             fi
             current_version=""
         fi
@@ -527,27 +576,23 @@ print_menu() {
 
 # Интерактивный выбор и загрузка Xray-core
 get_xray_core() {
+    local -a versions=() prereleases=()
     xray_load_source || exit 1
     xray_choose_source || exit 0
     identify_the_operating_system_and_architecture
     clear
     
-    local show_prereleases=false
-    
-    if ! fetch_versions "$show_prereleases"; then
-        # Стабильных релизов может не оказаться в выборке GitHub (XTLS помечает
-        # pre-release почти все релизы). Не вылетаем, а откатываемся на показ
-        # всех релизов — иначе до меню с опцией A вообще не добраться.
-        colorized_echo yellow "   Falling back to all releases (incl. pre-releases)..."
-        show_prereleases=true
-        versions=(); prereleases=()
-        fetch_versions "$show_prereleases" || true
-    fi
-    
+    # Show all releases, newest first (as remnanode.sh does): the newest node
+    # needs the newest Xray-core, which XTLS usually ships as a pre-release.
+    # S still switches to stable releases only.
+    local show_prereleases=true
+
+    fetch_versions "$show_prereleases" || true
+
     while true; do
         print_menu
         echo -n -e "\033[1;37mSelect option [number, M, A/S, R, P, B, Q]:\033[0m "
-        read choice
+        read -r choice || exit 0
         
         if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && [ "$choice" -le "${#versions[@]}" ]; then
             choice=$((choice - 1))
@@ -557,7 +602,8 @@ get_xray_core() {
             echo
             if [ "$selected_prerelease" = "true" ]; then
                 colorized_echo yellow "⚠️  Selected pre-release version: $selected_version"
-                colorized_echo cyan "   Pre-releases may contain bugs and are not recommended for production."
+                colorized_echo cyan "   XTLS ships most releases as pre-releases, and the current node needs a recent one."
+                colorized_echo cyan "   Use B in the Xray menu to restore the previous backup."
                 read -p "Are you sure you want to continue? (y/n): " -r confirm_prerelease
                 if [[ ! $confirm_prerelease =~ ^[Yy]$ ]]; then
                     colorized_echo red "❌ Installation cancelled."
@@ -737,31 +783,35 @@ escape_for_sed() {
     echo "$text" | sed 's/[]\.*^$()+?{|[]/\\&/g' | sed 's/\t/\\t/g'
 }
 
-# Update docker-compose.yml configuration
+# True when a compose file runs the remnawave/node image (not the panel or
+# anything else that happens to live in a *remna* directory).
+is_node_compose_file() {
+    [ -f "$1" ] && grep -qE '^[[:space:]]*image:[[:space:]]*["'"'"']?[^[:space:]]*remnawave/node([:@"'"'"'[:space:]]|$)' "$1"
+}
+
+# Update docker-compose.yml configuration: mount the external Xray (and geo
+# files) into the remnawave/node service only. Other services in the same file
+# are never touched.
 update_docker_compose() {
     local compose_file="$REMNANODE_DIR/docker-compose.yml"
-    local xray_file="/var/lib/remnanode/xray"
-    local geoip_file="/var/lib/remnanode/geoip.dat"
-    local geosite_file="/var/lib/remnanode/geosite.dat"
-    
+
     if [ ! -f "$compose_file" ]; then
         colorized_echo red "docker-compose.yml file not found in $REMNANODE_DIR"
         exit 1
     fi
-    
+
     colorized_echo blue "Creating backup of docker-compose.yml..."
-    backup_file=$(create_backup "$compose_file")
-    if [ $? -eq 0 ]; then
+    if backup_file=$(create_backup "$compose_file"); then
         colorized_echo green "Backup created: $backup_file"
     else
         colorized_echo red "Failed to create backup"
         exit 1
     fi
-    
+    local COMPOSE_FILE="$compose_file" APP_NAME="${APP_NAME:-remnanode}"
     xray_edit_compose install || exit 1
 
     colorized_echo green "docker-compose.yml configuration updated"
-    
+
     # Show what was mounted
     colorized_echo blue "📋 Mounted volumes:"
     colorized_echo green "   ✅ xray → /usr/local/bin/xray"
@@ -837,12 +887,14 @@ main_impl() {
     colorized_echo blue "📋 Installation details:"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Version:" "$selected_version"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Architecture:" "$ARCH"
-    printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Install path:" "/var/lib/remnanode/xray"
+    printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Install path:" "$XRAY_FILE"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "RemnaNode:" "$REMNANODE_DIR"
     
     echo
     colorized_echo blue "🔍 Checking installation..."
-    if installed_version=$("/var/lib/remnanode/xray" -version 2>/dev/null | head -n1 | awk '{print $2}'); then
+    # Check the binary's own exit status, not that of a pipeline after it.
+    if installed_version=$("$XRAY_FILE" version 2>/dev/null); then
+        installed_version=$(printf '%s\n' "$installed_version" | head -n1 | awk '{print $2}')
         colorized_echo green "✅ Xray-core working correctly"
         printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Running version:" "$installed_version"
     else

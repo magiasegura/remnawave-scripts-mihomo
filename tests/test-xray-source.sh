@@ -40,6 +40,7 @@ for script in remnanode.sh remnanode-xray-update.sh; do
     APP_NAME=test-node
     mode=good
     curl() {
+        if [[ "$*" = *.dgst* ]]; then printf 404; return 22; fi
         printf '%s\n' "$*" >> "$sandbox/requests"
         [ "$mode" != network ] || return 22
         if [[ "$*" = *releases/tags/* ]]; then

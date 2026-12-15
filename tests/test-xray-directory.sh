@@ -14,6 +14,7 @@ for script in remnanode.sh remnanode-xray-update.sh; do
     chmod 750 "$DATA_DIR/xray"
     echo 'original compose' > "$COMPOSE_FILE"
     curl() {
+        if [[ "$*" = *.dgst* ]]; then printf 404; return 22; fi
         while [ "$#" -gt 0 ]; do
             if [ "$1" = -o ]; then echo archive > "$2"; return; fi
             shift

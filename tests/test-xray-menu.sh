@@ -52,16 +52,18 @@ for script in remnanode.sh remnanode-xray-update.sh; do
     grep -Fq $'   \033[38;5;15mB: \033[0m ' "$sandbox/menu"
     grep -Fq $'\033[38;5;117mJolymmiles/Xray-core\033[0m' "$sandbox/menu"
     ! grep -q '^Selected source:\|^P: Choose source\|^B: Roll back' "$sandbox/menu"
-    grep -q 'Jolymmiles/Xray-core/releases?per_page=100' "$sandbox/requests"
+    grep -q 'Jolymmiles/Xray-core/releases?per_page=8' "$sandbox/requests"
     echo "PASS: $script source switch and numbered version use selected repository"
     printf '1\nm\nv1.2.3\n' | (get_xray_core) > "$sandbox/menu"
     [ "$(cat "$sandbox/result")" = 'XTLS/Xray-core v1.2.3' ]
     grep -Fq 'Manual Version Entry' "$sandbox/menu"
     echo "PASS: $script manual tag validation uses selected source"
-    printf '\na\n2\ny\n' | (get_xray_core) > "$sandbox/menu"
+    printf '\ns\na\n2\ny\n' | (get_xray_core) > "$sandbox/menu"
     [ "$(cat "$sandbox/result")" = 'XTLS/Xray-core v2.0.0-beta' ]
     echo "PASS: $script pre-release toggle and confirmation still work"
     printf '\ns\nr\nq\n' | (get_xray_core) > "$sandbox/menu"
+    grep -q 'XTLS/Xray-core/releases?per_page=100' "$sandbox/requests"
+    grep -Fiq 'Stable only' "$sandbox/menu"
     echo "PASS: $script stable filter, refresh and quit remain available"
     offline=true
     printf '\nb\ny\n' | (get_xray_core) > "$sandbox/menu"

@@ -22,7 +22,8 @@ script marks the regions the tests need:
 matching (rather than brace matching) is deliberate: the Caddyfile templates are
 heredocs full of lines that are a bare `}` in column 0.
 
-Blocks: `managed-files`, `caddyfile-template`, `caddy-safety`, `caddyfile-migration`.
+Blocks: `managed-files`, `caddyfile-template`, `caddy-safety`, `caddyfile-migration`,
+`cli-help-dispatch`.
 
 ## Suites
 
@@ -49,18 +50,30 @@ unchanged configuration/site/certificate files, and rejection of an invalid CLI.
 | Suite | Covers |
 |---|---|
 | `test-managed-files.sh` | ownership marker, sha256 sidecar, backup rotation, the guarded-write decision table |
-| `test-caddy-safety.sh` | domain collection, catch-all opt-in, validate-before-reload, health check, automatic rollback, and the 11.09 incident replayed through `migrate_caddyfile` |
+| `test-caddy-safety.sh` | domain collection, catch-all opt-in, validate-before-reload, health check, automatic rollback (also after an interactive "y" replace), the installer's one-off-container validation, restart-loop detection and snapshot restore, and the 11.09 incident replayed through `migrate_caddyfile` |
+| `test-cli-help.sh` | `<command> --help` prints help and never runs the command (runs the real script with `docker`/`curl` stubbed), `-n` still reaches `up`/`restart`, `caddy <sub> --help` shows the Caddy help, `--name` needs a letter, and an inactive UFW is not reported as blocking 80/443 |
 | `test-no-unguarded-writes.sh` | structural scan: every write to a managed config path must be gated |
 | `test-remnanode-version.sh` | old package-based and new bundled node versions, menu/status output with built-in or external Xray, and missing metadata |
+| `test-remnanode-safety.sh` | RemnaNode and the standalone Xray updater: bounded, non-fatal IP lookup; checksum-verified, test-run Xray swap with `xray.bak` rollback; set -e-safe volume counting; pull retry status; running-only status; per-command `--help`/`-n`; `.env` permissions; node-service-only compose edits |
+| `test-wtm.sh` | `wtm.sh`: temporary DNS restored on early failure / signal / success (incl. IPv6-only resolvers and the wtm-owned backup), `Table = off` + rp_filter in the wg-quick profile, service restart on reinstall, Tor DNSPort checked over UDP with exact address match, `Account type` parsing, `install-all` independence, confirmed removal that keeps `/var/lib/tor`, `degraded` WARP state, license-key escaping and rollback |
+| `test-selfsteal-server-choice.sh` | the installer's Caddy/Nginx question: Enter/1/2, retry on bad input, and no prompt with `--caddy`/`--nginx`, `--force`, no TTY or an existing install |
+| `test-netbird.sh` | `netbird.sh`: install detection after removal (bash hash), in-place `update` that never removes NetBird, `init` not forcing a reinstall, errexit inside menu/init/ansible wrappers, UFW `Status: inactive`, menu exit on EOF without `TERM`, `--setup-key-file`, quiet-mode logging, `init <cmd>` rejection |
+| `test-restore.sh` | restore safety: relative `--file` (also run from inside the install dir), `--name`/`--path` validation, failure propagates (no "Restore Completed!", non-zero exit), staging extraction leaves the install intact on tar/structure/volume-backup errors, real rollback (old dir back + full safety-dump re-import + services restarted), no DROP without a safety dump, compose `container_name` under another name, version-check abort, Telegram bot DB started before import (no `down -v`/`rm -f`), panel services stopped before DROP SCHEMA in database-only restores (and started again after rollback), `restore.sh` cleanup of the extracted `db_backup.sql`, `remnawave-backup.sh` never copying a stale dump over the fresh one, compose-resolved DB names in the generated backup / `restore-volume.sh`, `.env` secret parsing (CR, matching quotes) |
 
 The RemnaNode suite loads functions directly from `remnanode.sh`. It runs the real
 version parser in Node.js with fixture files and replaces only the Docker boundary;
 it does not start or modify containers. This suite needs Node.js on the test host
 and reports a skip when it is unavailable.
 
+The NetBird suite evals every function from `netbird.sh` and runs each case with a
+hermetic `PATH` (stubs for `netbird`, `apt-get`, `dpkg-query`, `curl`, `ufw`, ... plus
+basic coreutils only), so a real NetBird or package manager on the test host is
+never touched.
+
 `docker` and `curl` are stubbed through a `PATH` shim per sandbox, driven by
-`STUB_CADDY_RUNNING`, `STUB_VALIDATE_EXIT`, `STUB_RELOAD_EXIT`,
-`STUB_DEAD_DOMAINS` and `STUB_DEAD_AFTER_RELOAD`.
+`STUB_CADDY_RUNNING`, `STUB_VALIDATE_EXIT` (exec and one-off `run`),
+`STUB_RELOAD_EXIT`, `STUB_DEAD_DOMAINS`, `STUB_DEAD_AFTER_RELOAD` and
+`STUB_INSPECT_SEQ` (successive `docker inspect` answers, `|`-separated).
 
 ## Seeing a suite fail
 

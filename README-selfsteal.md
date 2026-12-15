@@ -2,7 +2,7 @@
 
 # 🎭 Selfsteal — Caddy/Nginx для Reality
 
-[![Версия](https://img.shields.io/badge/selfsteal.sh-2.11.2-jm.3-blue.svg)](#-что-нового)
+[![Версия](https://img.shields.io/badge/selfsteal.sh-2.12.0-jm.1-blue.svg)](#-что-нового)
 [![Веб-сервер](https://img.shields.io/badge/Caddy_%7C_Nginx-supported-brightgreen.svg)](#-сравнение-caddy-vs-nginx)
 [![Шаблоны](https://img.shields.io/badge/шаблонов-11_AI--generated-purple.svg)](#-шаблоны-сайтов)
 [![Лицензия MIT](https://img.shields.io/badge/Лицензия-MIT-yellow.svg)](./LICENSE)
@@ -21,6 +21,7 @@
 
 | Версия | Главное |
 |---|---|
+| **2.12.0-jm.1** | `install` без `--caddy`/`--nginx` спрашивает, какой веб-сервер ставить (Enter — Caddy). При уже установленном сервере установщик пропускает выбор. Флаги, `--force` и запуск без терминала работают как раньше ([#57](https://github.com/DigneZzZ/remnawave-scripts/issues/57)). Исправлен `selfsteal --help` / `-h` — падал с `show_help: command not found` |
 | **2.11.2-jm.3** | Скрытый ввод токена и ввод Zone ID прямо в меню, автоматическое создание файла доступа с правами `600` |
 | **2.11.2-jm.2** | Настройка Cloudflare DNS-01 из меню Nginx: пункт 15, выбор файла доступа и отображение текущего статуса |
 | **2.11.2-jm.1** | Наш форк: Cloudflare DNS-01, отдельный закрытый файл токена, продление без остановки Nginx и восстановление прежних сертификатов при ошибке установки |
@@ -201,8 +202,11 @@ DNS-01 подтверждает владение доменом для серт�
 ## ⚡ Установка
 
 ```bash
-# Caddy (по умолчанию)
+# Интерактивно: установщик спросит Caddy или Nginx
 bash <(curl -Ls https://raw.githubusercontent.com/magiasegura/remnawave-scripts-mihomo/feature/jolymmiles-xray/selfsteal.sh) @ install
+
+# Caddy без вопроса
+bash <(curl -Ls https://raw.githubusercontent.com/magiasegura/remnawave-scripts-mihomo/feature/jolymmiles-xray/selfsteal.sh) @ --caddy install
 
 # Nginx с Unix socket (рекомендуется — см. сравнение ниже)
 bash <(curl -Ls https://raw.githubusercontent.com/magiasegura/remnawave-scripts-mihomo/feature/jolymmiles-xray/selfsteal.sh) @ --nginx install

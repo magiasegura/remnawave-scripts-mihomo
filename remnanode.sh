@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Version: 4.6.2-jm.3
+# Version: 4.6.3-jm.1
 set -e
-SCRIPT_VERSION="4.6.2-jm.3"
+SCRIPT_VERSION="4.6.3-jm.1"
 
 # Original invocation, captured before any shifting, so a self-update can
 # re-exec the new script with exactly the command the user typed.
@@ -61,6 +61,12 @@ AUTORESTART_SUBCOMMAND=""
 AUTORESTART_HOUR=""
 AUTORESTART_MINUTE=""
 AUTORESTART_SCHEDULE=""
+
+# Per-command options (up/restart: -n/--no-logs, logs: -n/--no-follow) are
+# collected here and forwarded to the command; `<cmd> --help` is deferred until
+# the functions below are defined.
+COMMAND_ARGS=()
+SHOW_COMMAND_HELP="false"
 
 while [[ $# -gt 0 ]]; do
     key="$1"
@@ -220,8 +226,17 @@ while [[ $# -gt 0 ]]; do
             fi
         ;;
         --help|-h)
-            show_command_help "$COMMAND"
-            exit 0
+            SHOW_COMMAND_HELP="true"
+            shift
+        ;;
+        -n|--no-logs|--no-follow)
+            if [[ "$COMMAND" == "up" || "$COMMAND" == "restart" || "$COMMAND" == "logs" ]]; then
+                COMMAND_ARGS+=("$1")
+            else
+                echo "Error: $1 is only allowed with 'up', 'restart' or 'logs' commands."
+                exit 1
+            fi
+            shift
         ;;
         enable|disable|status|test)
             if [[ "$COMMAND" == "auto-restart" ]]; then
@@ -293,13 +308,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Fetch IP address from ipinfo.io API
-NODE_IP=$(curl -s -4 ifconfig.io)
-
-# If the IPv4 retrieval is empty, attempt to retrieve the IPv6 address
-if [ -z "$NODE_IP" ]; then
-    NODE_IP=$(curl -s -6 ifconfig.io)
-fi
+# The public IP is resolved lazily by resolve_node_ip, only by the commands
+# that display it: a lookup at startup made every command wait on (or, under
+# set -e, die silently with) an unreachable ifconfig.io.
+NODE_IP=""
 
 if [[ "$COMMAND" == "install" || "$COMMAND" == "install-script" ]] && [ -z "$APP_NAME" ]; then
     APP_NAME="remnanode"
@@ -374,6 +386,39 @@ colorized_echo() {
         "cyan") printf "\e[${style};96m${text}\e[0m\n" ;;
         *) echo "${text}" ;;
     esac
+}
+
+# Resolve the public IP once, on demand. Bounded by --max-time and never fatal
+# under set -e: a dead lookup service shows "unknown" instead of hanging or
+# killing the command. Anything that does not look like an address (an HTML
+# error page, a captive portal) is discarded.
+resolve_node_ip() {
+    [ -n "$NODE_IP" ] && return 0
+    local family candidate
+    for family in -4 -6; do
+        candidate=$(curl -s "$family" --connect-timeout 3 --max-time 5 ifconfig.io 2>/dev/null || true)
+        candidate=$(printf '%s' "$candidate" | tr -d '[:space:]')
+        if [[ "$candidate" =~ ^[0-9A-Fa-f.:]+$ ]] && [[ "$candidate" == *[.:]* ]]; then
+            NODE_IP="$candidate"
+            return 0
+        fi
+    done
+    NODE_IP="unknown"
+    return 0
+}
+
+# .env holds SECRET_KEY: create it (and its backups) owner-only before any
+# content is written, and tighten files left world-readable by older versions.
+prepare_secret_file() {
+    ( umask 077; : > "$1" ) && chmod 600 "$1"
+}
+
+secure_env_files() {
+    local f
+    for f in "$ENV_FILE" "$ENV_FILE".backup.*; do
+        [ -f "$f" ] && chmod 600 "$f" 2>/dev/null
+    done
+    return 0
 }
 
 check_running_as_root() {
@@ -752,15 +797,15 @@ xray_edit_compose() {
             for (i=1; i<=NR; i++) {
                 line=lines[i]
                 if (line ~ /\t|\r/) fail("tabs or CRLF are unsupported")
-                if (line ~ /^services:[ ]*$/) { services=1; continue }
+                if (line ~ /^services:[ ]*(#.*)?$/) { services=1; continue }
                 if (!services) continue
                 if (line ~ /^[^ #]/) { if (current) ends[current]=i-1; break }
                 if (!level && line !~ /^[ ]*(#.*)?$/) {
-                    if (line !~ /^ +[A-Za-z0-9_-]+:[ ]*$/) fail("unsupported service declaration")
+                    if (line !~ /^ +[A-Za-z0-9_.-]+:[ ]*(#.*)?$/) fail("unsupported service declaration")
                     level=indent(line)
                 }
-                if (level && indent(line)==level && line !~ /^[ ]*(#.*)?$/ && line !~ /^ +[A-Za-z0-9_-]+:[ ]*$/) fail("unsupported service declaration")
-                if (level && indent(line)==level && line ~ /^ +[A-Za-z0-9_-]+:[ ]*$/) {
+                if (level && indent(line)==level && line !~ /^[ ]*(#.*)?$/ && line !~ /^ +[A-Za-z0-9_.-]+:[ ]*(#.*)?$/) fail("unsupported service declaration")
+                if (level && indent(line)==level && line ~ /^ +[A-Za-z0-9_.-]+:[ ]*(#.*)?$/) {
                     if (current) ends[current]=i-1
                     current++; starts[current]=i; ends[current]=NR
                 } else if (current) {
@@ -791,10 +836,11 @@ xray_edit_compose() {
                     kept[++count]=entry; items++
                 }
             }
-            insertion=vs ? vs : start+1
+            insertion=vs ? vs : end+1
             for (i=1; i<=NR+1; i++) {
                 if (i==insertion) {
-                    if (mode=="install" || items) print spaces "volumes:"
+                    if (mode=="install" || items) print (vs ? lines[vs] : spaces "volumes:")
+                    else if (vs) print spaces "# volumes:"
                     for (j=1; j<=count; j++) print kept[j]
                     if (mode=="install") {
                         print spaces "  - " data "/xray:/usr/local/bin/xray"
@@ -868,14 +914,34 @@ xray_transaction() (
 )
 
 xray_install_release() {
-    local version="$1" file
+    local version="$1" file url status digest expected actual
     xray_valid_tag "$version" || return 1
     case "$XRAY_REPO" in XTLS/Xray-core|Jolymmiles/Xray-core) ;; *) return 1 ;; esac
     XRAY_STAGE=$(mktemp -d "$DATA_DIR/.xray-stage.XXXXXX") || return 1
     echo "Downloading $XRAY_REPO $version ($ARCH)"
+    url="https://github.com/$XRAY_REPO/releases/download/$version/Xray-linux-$ARCH.zip"
     curl -fL --connect-timeout 15 --max-time 300 --retry 2 \
-        "https://github.com/$XRAY_REPO/releases/download/$version/Xray-linux-$ARCH.zip" \
-        -o "$XRAY_STAGE/release.zip" || return 1
+        "$url" -o "$XRAY_STAGE/release.zip" || return 1
+    digest="$XRAY_STAGE/release.dgst"
+    if status=$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 \
+        -o "$digest" -w '%{http_code}' "$url.dgst"); then
+        expected=$(sed -n 's/^SHA2-256=[[:space:]]*\([[:xdigit:]]\{64\}\)[[:space:]]*$/\1/p' "$digest" | head -n1 | tr 'A-F' 'a-f')
+        if [ -z "$expected" ]; then
+            echo 'Release digest contains no SHA2-256 checksum' >&2
+            return 1
+        fi
+        actual=$(sha256sum "$XRAY_STAGE/release.zip") || return 1
+        if [ "$(printf '%s\n' "$actual" | cut -d ' ' -f1)" != "$expected" ]; then
+            echo 'SHA-256 mismatch for the Xray release archive' >&2
+            return 1
+        fi
+        echo 'Xray release checksum verified'
+    elif [ "$status" = 404 ]; then
+        echo 'No release digest is available; archive integrity not verified' >&2
+    else
+        echo 'Could not download the Xray release digest' >&2
+        return 1
+    fi
     # Extract only known members; archive paths and symlinks never reach DATA_DIR.
     unzip -p "$XRAY_STAGE/release.zip" xray > "$XRAY_STAGE/xray" || return 1
     [ -s "$XRAY_STAGE/xray" ] || return 1
@@ -895,6 +961,7 @@ xray_install_release() {
             mv -fT "$XRAY_STAGE/$file" "$DATA_DIR/$file" || return 1
         fi
     done
+    "$DATA_DIR/xray" -version || return 1
     printf '%s\n' "$XRAY_REPO" > "$DATA_DIR/xray-source" || return 1
     printf '%s\n' "$version" > "$DATA_DIR/xray-version" || return 1
 }
@@ -1024,49 +1091,20 @@ EOL
             colorized_echo blue "Migrated commented volume: $OLD_LOG_DIR -> $LOG_DIR"
         fi
 
-        local service_indent=$(get_service_property_indentation "$COMPOSE_FILE")
-        local indent_type=""
-        if [[ "$service_indent" =~ $'\t' ]]; then
-            indent_type=$'\t'
+        # Add the logs mount to the remnawave/node service only (an existing
+        # one is replaced, not duplicated; a "# volumes:" key is uncommented).
+        local logs_add logs_drop
+        logs_add=$(mktemp) && logs_drop=$(mktemp) || { colorized_echo red "mktemp failed"; return; }
+        echo "$LOG_DIR:$LOG_DIR" > "$logs_add"
+        echo "$LOG_DIR:$LOG_DIR" > "$logs_drop"
+        if node_compose_edit_volumes "$COMPOSE_FILE" "$logs_add" "$logs_drop"; then
+            colorized_echo green "Logs volume mounted in the node service"
         else
-            indent_type="  "
+            colorized_echo red "No service with the remnawave/node image found in $COMPOSE_FILE"
+            rm -f "$logs_add" "$logs_drop"
+            return
         fi
-        local volume_item_indent="${service_indent}${indent_type}"
-        
-
-        local escaped_service_indent=$(escape_for_sed "$service_indent")
-        local escaped_volume_item_indent=$(escape_for_sed "$volume_item_indent")
-        
-
-        if grep -q "^${escaped_service_indent}volumes:" "$COMPOSE_FILE"; then
-            # Check for UNCOMMENTED volume line (not starting with #)
-            if grep -qE "^[[:space:]]*-[[:space:]]*${LOG_DIR}:${LOG_DIR}" "$COMPOSE_FILE"; then
-                colorized_echo yellow "Logs volume already exists in volumes section"
-            # Check for COMMENTED volume line and uncomment it
-            elif grep -qE "^[[:space:]]*#[[:space:]]*-[[:space:]]*${LOG_DIR}:${LOG_DIR}" "$COMPOSE_FILE"; then
-                sed -i "s|^\\([[:space:]]*\\)#[[:space:]]*\\(-[[:space:]]*${LOG_DIR}:${LOG_DIR}\\)|\\1\\2|g" "$COMPOSE_FILE"
-                colorized_echo green "Uncommented logs volume line"
-            else
-                sed -i "/^${escaped_service_indent}volumes:/a\\${volume_item_indent}- $LOG_DIR:$LOG_DIR" "$COMPOSE_FILE"
-                colorized_echo green "Added logs volume to existing volumes section"
-            fi
-        elif grep -q "^${escaped_service_indent}# volumes:" "$COMPOSE_FILE"; then
-            # Uncomment the volumes: key
-            sed -i "s|^${escaped_service_indent}# volumes:|${service_indent}volumes:|g" "$COMPOSE_FILE"
-
-            # Check for commented LOG_DIR line with flexible whitespace matching
-            if grep -qE "^[[:space:]]*#[[:space:]]*-[[:space:]]*${LOG_DIR}:${LOG_DIR}" "$COMPOSE_FILE"; then
-                sed -i "s|^\\([[:space:]]*\\)#[[:space:]]*\\(-[[:space:]]*${LOG_DIR}:${LOG_DIR}\\)|\\1\\2|g" "$COMPOSE_FILE"
-                colorized_echo green "Uncommented volumes section and logs volume line"
-            else
-                sed -i "/^${escaped_service_indent}volumes:/a\\${volume_item_indent}- $LOG_DIR:$LOG_DIR" "$COMPOSE_FILE"
-                colorized_echo green "Uncommented volumes section and added logs volume line"
-            fi
-        else
-            sed -i "/^${escaped_service_indent}restart: always/a\\${service_indent}volumes:\\n${volume_item_indent}- $LOG_DIR:$LOG_DIR" "$COMPOSE_FILE"
-            colorized_echo green "Added new volumes section with logs volume"
-        fi
-        
+        rm -f "$logs_add" "$logs_drop"
 
         colorized_echo blue "Validating docker-compose.yml..."
         if validate_compose_file "$COMPOSE_FILE"; then
@@ -1644,6 +1682,7 @@ install_remnanode() {
     fi
 
     colorized_echo blue "Generating .env file"
+    prepare_secret_file "$ENV_FILE"
     cat > "$ENV_FILE" <<EOL
 ### NODE ###
 NODE_PORT=$NODE_PORT
@@ -1761,6 +1800,25 @@ uninstall_remnanode() {
     fi
 }
 
+# Remove the host-side files this script created for the install: the
+# auto-restart cron job and its logrotate config, and the log logrotate config
+# when it is the one written for this install's $LOG_DIR.
+uninstall_remnanode_host_files() {
+    local f
+    for f in "/etc/cron.d/${APP_NAME}-autorestart" "/etc/logrotate.d/${APP_NAME}-autorestart"; do
+        if [ -f "$f" ]; then
+            colorized_echo yellow "Removing $f"
+            rm -f "$f"
+        fi
+    done
+    f="/etc/logrotate.d/remnanode"
+    if [ -f "$f" ] && grep -qF "$LOG_DIR/*.log" "$f"; then
+        colorized_echo yellow "Removing $f"
+        rm -f "$f"
+    fi
+    return 0
+}
+
 uninstall_remnanode_docker_images() {
     images=$(docker images | grep remnawave/node | awk '{print $3}')
     if [ -n "$images" ]; then
@@ -1846,6 +1904,11 @@ docker_pull_with_retry() {
 
         attempt=$((attempt + 1))
     done
+
+    # Reached when the last attempt failed on the IPv6 branch: the loop's own
+    # status is 0, so the failure has to be reported explicitly.
+    colorized_echo red "❌ Image pull failed after $max_retries attempts."
+    return 1
 }
 
 # True when the image docker-compose.yml points at is already in the local store.
@@ -1964,17 +2027,29 @@ is_remnanode_installed() {
     fi
 }
 
+# Containers exist (running or exited). down, uninstall and logs use this:
+# they are as useful for a crashed node as for a running one.
+remnanode_has_containers() {
+    is_remnanode_installed || return 1
+    detect_compose
+    [ -n "$($COMPOSE -f "$COMPOSE_FILE" ps -q -a 2>/dev/null)" ]
+}
+
 is_remnanode_up() {
     if ! is_remnanode_installed; then
         return 1
     fi
     
     detect_compose
-    if [ -z "$($COMPOSE -f $COMPOSE_FILE ps -q -a)" ]; then
-        return 1
-    else
-        return 0
-    fi
+    # `ps -q -a` also lists exited containers, so a crashed node looked "up".
+    # Only a container whose state is actually running counts.
+    local id
+    for id in $($COMPOSE -f "$COMPOSE_FILE" ps -q -a 2>/dev/null); do
+        if [ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" = "true" ]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Read the installed node, independently of the built-in or mounted Xray.
@@ -2079,6 +2154,7 @@ install_command() {
     echo
     
     echo -e "\033[1;37m🌐 Connection Information:\033[0m"
+    resolve_node_ip
     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;250m%s\033[0m\n" "IP Address:" "$NODE_IP"
     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;250m%s\033[0m\n" "Port:" "$NODE_PORT"
     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;250m%s:%s\033[0m\n" "Full URL:" "$NODE_IP" "$NODE_PORT"
@@ -2135,11 +2211,12 @@ uninstall_command() {
     fi
     
     detect_compose
-    if is_remnanode_up; then
+    if remnanode_has_containers; then
         down_remnanode
     fi
     uninstall_remnanode_script
     uninstall_remnanode
+    uninstall_remnanode_host_files
     uninstall_remnanode_docker_images
     
     read -p "Do you want to remove Remnanode data files too ($DATA_DIR)? (y/n) "
@@ -2229,7 +2306,7 @@ down_command() {
     
     detect_compose
     
-    if ! is_remnanode_up; then
+    if ! remnanode_has_containers; then
         colorized_echo red "Remnanode already down"
         exit 1
     fi
@@ -2340,7 +2417,7 @@ logs_command() {
     
     detect_compose
     
-    if ! is_remnanode_up; then
+    if ! remnanode_has_containers; then
         colorized_echo red "Remnanode is not up."
         exit 1
     fi
@@ -2419,6 +2496,7 @@ migrate_env_variables() {
     echo
     
     if [ "$env_type" = "env_file" ]; then
+        secure_env_files
         migrate_env_file
     elif [ "$env_type" = "inline" ]; then
         migrate_inline_env
@@ -2475,6 +2553,7 @@ migrate_env_file() {
     # Создаем backup
     local backup_file="${env_file}.backup.$(date +%Y%m%d_%H%M%S)"
     cp "$env_file" "$backup_file"
+    chmod 600 "$backup_file"
     colorized_echo green "✅ Backup created: $backup_file"
     
     # Выполняем миграцию
@@ -2609,6 +2688,7 @@ migrate_to_env_file() {
     local secret_key=$(grep -A 10 "environment:" "$COMPOSE_FILE" 2>/dev/null | grep "SECRET_KEY" | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs)
     
     # Создаем .env файл
+    prepare_secret_file "$ENV_FILE"
     cat > "$ENV_FILE" <<EOL
 ### NODE ###
 NODE_PORT=${node_port:-3000}
@@ -2706,6 +2786,7 @@ migrate_deprecated_ports() {
     # Create backup before modifying
     local backup_file="${env_file}.backup.$(date +%Y%m%d_%H%M%S)"
     cp "$env_file" "$backup_file"
+    chmod 600 "$backup_file"
     
     # Remove deprecated variables
     if [ "$has_supervisord_port" = true ]; then
@@ -3012,7 +3093,16 @@ audit_compose_file() {
     echo
     
     colorized_echo blue "   Your docker-compose.yml can be regenerated from the current template."
-    colorized_echo gray "   All settings (image, volumes, env_file) will be preserved."
+    colorized_echo gray "   Kept: image, container name, volumes and env_file (.env)."
+    colorized_echo yellow "   Anything else you added (ports, devices, logging, sysctls, extra"
+    colorized_echo yellow "   services, ...) is NOT carried over. A timestamped backup is made first."
+    local preview
+    if preview=$(mktemp) && render_compose_template "$compose_file" "$preview"; then
+        echo
+        colorized_echo blue "   Proposed changes:"
+        diff -u "$compose_file" "$preview" | sed 's/^/      /' || true
+    fi
+    rm -f "$preview"
     echo
     read -p "   Regenerate docker-compose.yml? [y/N]: " -r regen_choice
     
@@ -3026,12 +3116,12 @@ audit_compose_file() {
     return 0
 }
 
-# Regenerate docker-compose.yml preserving user settings (image, volumes, container name)
-regenerate_compose_file() {
-    local compose_file="$COMPOSE_FILE"
-    
-    colorized_echo blue "   📝 Regenerating docker-compose.yml..."
-    
+# Render the current template into $2, carrying over from $1 only the image,
+# container name and volumes (active and commented). Everything else in the
+# old file (ports, devices, logging, sysctls, extra services, ...) is dropped.
+render_compose_template() {
+    local compose_file="$1" out="$2"
+
     # Extract current image
     local current_image=$(grep -E "image:.*remnawave/node" "$compose_file" 2>/dev/null | awk '{print $NF}' | tr -d '"' | tr -d "'" | head -1)
     if [ -z "$current_image" ]; then
@@ -3083,13 +3173,8 @@ regenerate_compose_file() {
         fi
     done < "$compose_file"
     
-    # Create backup
-    local backup_file="${compose_file}.backup.$(date +%Y%m%d_%H%M%S)"
-    cp "$compose_file" "$backup_file"
-    colorized_echo green "   ✅ Backup: $backup_file"
-    
     # Generate new docker-compose.yml from current template
-    cat > "$compose_file" <<EOL
+    cat > "$out" <<EOL
 services:
   remnanode:
     container_name: $current_container
@@ -3110,22 +3195,22 @@ EOL
     # Re-add volumes section
     if [ ${#volumes[@]} -gt 0 ]; then
         # Has active volumes — write them, plus any commented ones
-        echo "    volumes:" >> "$compose_file"
+        echo "    volumes:" >> "$out"
         for vol in "${volumes[@]}"; do
-            echo "      - $vol" >> "$compose_file"
+            echo "      - $vol" >> "$out"
         done
         for vol in "${commented_volumes[@]}"; do
-            echo "      # - $vol" >> "$compose_file"
+            echo "      # - $vol" >> "$out"
         done
     elif [ ${#commented_volumes[@]} -gt 0 ]; then
         # Only commented volumes — preserve them
-        echo "    # volumes:" >> "$compose_file"
+        echo "    # volumes:" >> "$out"
         for vol in "${commented_volumes[@]}"; do
-            echo "    #   - $vol" >> "$compose_file"
+            echo "    #   - $vol" >> "$out"
         done
     elif [ "$has_volumes_section" = false ]; then
         # No volumes section at all — add default commented template
-        cat >> "$compose_file" <<EOL
+        cat >> "$out" <<EOL
     # volumes:
     #   - $XRAY_FILE:/usr/local/bin/xray
     #   - $GEOIP_FILE:/usr/local/share/xray/geoip.dat
@@ -3135,6 +3220,31 @@ EOL
 EOL
     fi
     
+    return 0
+}
+
+# Regenerate docker-compose.yml from the template (see render_compose_template
+# for what is kept), with a timestamped backup and validation + rollback.
+regenerate_compose_file() {
+    local compose_file="$COMPOSE_FILE"
+    local rendered
+
+    colorized_echo blue "   📝 Regenerating docker-compose.yml..."
+    rendered=$(mktemp) || return 1
+    if ! render_compose_template "$compose_file" "$rendered"; then
+        rm -f "$rendered"
+        return 1
+    fi
+
+    # Create backup
+    local backup_file
+    backup_file="${compose_file}.backup.$(date +%Y%m%d_%H%M%S)"
+    cp "$compose_file" "$backup_file"
+    colorized_echo green "   ✅ Backup: $backup_file"
+
+    cat "$rendered" > "$compose_file"
+    rm -f "$rendered"
+
     # Validate the regenerated file
     colorized_echo blue "   Validating regenerated docker-compose.yml..."
     if validate_compose_file "$compose_file"; then
@@ -3468,7 +3578,7 @@ update_command() {
         echo -e "\033[38;5;250m   RemnaNode: \033[38;5;15mv${node_version}\033[0m"
         echo -e "\033[38;5;250m   Image ID:  \033[38;5;8m${final_image_id:-N/A}\033[0m"
         echo -e "\033[38;5;250m   Created:   \033[38;5;15m${final_created:-N/A}\033[0m"
-        echo -e "\033[38;5;250m   Script:    \033[38;5;15mv$current_script_version\033[0m"
+        echo -e "\033[38;5;250m   Script:    \033[38;5;15mv$SCRIPT_VERSION\033[0m"
         
         if [ "$was_running" = true ]; then
             echo -e "\033[38;5;250m   Status:    \033[1;32mRunning\033[0m"
@@ -3487,7 +3597,7 @@ update_command() {
         echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 40))\033[0m"
         echo -e "\033[1;37m📊 Current Status:\033[0m"
         
-        echo -e "\033[38;5;250m   Script:    \033[38;5;15mv$current_script_version\033[0m"
+        echo -e "\033[38;5;250m   Script:    \033[38;5;15mv$SCRIPT_VERSION\033[0m"
         
         if is_remnanode_up; then
             echo -e "\033[38;5;250m   Container: \033[1;32mRunning ✅\033[0m"
@@ -3566,6 +3676,7 @@ get_current_xray_core_version() {
 }
 
 get_xray_core() {
+    local -a versions=() prereleases=()
     xray_load_source || exit 1
     xray_choose_source || exit 0
     identify_the_operating_system_and_architecture
@@ -3697,7 +3808,7 @@ get_xray_core() {
                 if [ -n "$current_version" ] && [ $count -lt $max_count ]; then
                     versions+=("$current_version")
                     prereleases+=("$is_prerelease")
-                    ((count++)) || true
+                    count=$((count + 1))
                 fi
                 current_version=""
             fi
@@ -3714,24 +3825,19 @@ get_xray_core() {
         return 0
     }
     
-    # Инициализация
-    local show_prereleases=false
-    
+    # Инициализация: show all releases, newest first — the same choice
+    # install_latest_xray_core makes. The newest node needs the newest Xray-core,
+    # which XTLS usually ships as a pre-release; the latest stable is too old.
+    # S still switches to stable releases only.
+    local show_prereleases=true
+
     # Первоначальная загрузка версий
-    if ! fetch_versions "$show_prereleases"; then
-        # Стабильных релизов может не оказаться в выборке GitHub (XTLS помечает
-        # pre-release почти все релизы). Не вылетаем, а откатываемся на показ
-        # всех релизов — иначе до меню с опцией A вообще не добраться.
-        echo -e "\033[38;5;8m   Falling back to all releases (incl. pre-releases)...\033[0m"
-        show_prereleases=true
-        versions=(); prereleases=()
-        fetch_versions "$show_prereleases" || true
-    fi
-    
+    fetch_versions "$show_prereleases" || true
+
     while true; do
         print_menu
         echo -n -e "\033[1;37mSelect option [number, M, A/S, R, P, B, D, Q]:\033[0m "
-        read choice
+        read -r choice || exit 0
         
         if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && [ "$choice" -le "${#versions[@]}" ]; then
             choice=$((choice - 1))
@@ -3741,7 +3847,8 @@ get_xray_core() {
             echo
             if [ "$selected_prerelease" = "true" ]; then
                 echo -e "\033[1;33m⚠️  Selected pre-release version: \033[1;37m$selected_version\033[0m"
-                echo -e "\033[38;5;8m   Pre-releases may contain bugs and are not recommended for production.\033[0m"
+                echo -e "\033[38;5;8m   XTLS ships most releases as pre-releases, and the current node needs a recent one.\033[0m"
+                echo -e "\033[38;5;8m   Use B in the Xray menu to restore the previous backup.\033[0m"
                 read -p "Are you sure you want to continue? (y/n): " -r confirm_prerelease
                 if [[ ! $confirm_prerelease =~ ^[Yy]$ ]]; then
                     echo -e "\033[1;31m❌ Installation cancelled.\033[0m"
@@ -3984,6 +4091,110 @@ get_indentation_from_compose() {
 }
 
 # Обновленная функция для получения отступа для свойств сервиса
+# Print "<first line> <last non-blank line>" of the compose service whose image
+# is remnawave/node. Prints nothing when there is no such service.
+find_node_service_range() {
+    awk '
+        function close_svc(e) {
+            if (cur && cur_is_node && !done) { print cur, e; done = 1 }
+        }
+        /^services:[[:space:]]*(#.*)?$/ { ins = 1; next }
+        ins && /^[^[:space:]#]/ { close_svc(last); ins = 0; next }
+        ins {
+            if ($0 ~ /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*(#.*)?$/) {
+                ind = $0; sub(/[^[:space:]].*/, "", ind)
+                if (sind == "") sind = ind
+                if (ind == sind) { close_svc(last); cur = NR; cur_is_node = 0 }
+            }
+            if (cur && $0 ~ /^[[:space:]]+image:[[:space:]]*["\047]?[^[:space:]]*remnawave\/node/) cur_is_node = 1
+            if ($0 !~ /^[[:space:]]*$/) last = NR
+        }
+        END { if (ins) close_svc(last) }
+    ' "$1"
+}
+
+# Edit the `volumes:` list of the remnawave/node service ONLY; other services
+# in the same compose file are never touched.
+#   node_compose_edit_volumes <compose> <add_file> <drop_file>
+#   add_file  — "host:container" mounts to add (one per line, may be empty)
+#   drop_file — literal substrings; volume items of the node service that
+#               contain any of them are removed first (may be empty)
+# Adding uncomments a "# volumes:" key or creates the key at the end of the
+# service. When nothing is added and the list ends up empty, the key is
+# commented out. Returns 1 when there is no remnawave/node service.
+node_compose_edit_volumes() {
+    local compose="$1" add_file="$2" drop_file="$3"
+    local range svc_start svc_end prop_indent item_indent out
+    range=$(find_node_service_range "$compose")
+    [ -n "$range" ] || return 1
+    svc_start=${range% *}
+    svc_end=${range#* }
+
+    prop_indent=$(sed -n "$((svc_start + 1)),${svc_end}p" "$compose" \
+        | grep -vE '^[[:space:]]*(#|$)' | head -n1 | sed 's/[^[:space:]].*//')
+    [ -n "$prop_indent" ] || prop_indent="    "
+    if [[ "$prop_indent" == *$'\t'* ]]; then
+        item_indent="${prop_indent}"$'\t'
+    else
+        item_indent="${prop_indent}  "
+    fi
+
+    out=$(mktemp) || return 1
+    awk -v s="$svc_start" -v e="$svc_end" -v pi="$prop_indent" -v ii="$item_indent" \
+        -v addf="$add_file" -v dropf="$drop_file" '
+        BEGIN {
+            if (addf != "") while ((getline l < addf) > 0) if (l != "") { add = add ii "- " l "\n"; nadd++ }
+            if (dropf != "") while ((getline l < dropf) > 0) if (l != "") drops[++nd] = l
+        }
+        function is_drop(line,   i) {
+            if (line !~ /^[[:space:]]*-[[:space:]]/) return 0
+            for (i = 1; i <= nd; i++) if (index(line, drops[i])) return 1
+            return 0
+        }
+        function trimmed(x) { sub(/[[:space:]]+$/, "", x); return x }
+        { lines[NR] = $0 }
+        END {
+            # Pass 1: locate the volumes key of the node service.
+            key = 0; commented = 0
+            for (n = s; n <= e; n++) {
+                t = trimmed(lines[n])
+                if (t == pi "volumes:") { key = n; break }
+                if (t ~ ("^" pi "#[[:space:]]*volumes:$")) { key = n; commented = 1; break }
+            }
+            # The list under the key ends at the next line indented like a
+            # service property (or less). Only items inside it are dropped,
+            # never items of environment:, cap_add: and the like.
+            vend = key
+            if (key)
+                for (n = key + 1; n <= e; n++) {
+                    if (lines[n] ~ /^[[:space:]]*(#|$)/) { vend = n; continue }
+                    ind = lines[n]; sub(/[^[:space:]].*/, "", ind)
+                    if (length(ind) <= length(pi)) break
+                    vend = n
+                }
+            # Count the items that survive dropping (active key only).
+            kept = 0
+            if (key && !commented)
+                for (n = key + 1; n <= vend; n++)
+                    if (lines[n] !~ /^[[:space:]]*(#|$)/ && !is_drop(lines[n])) kept++
+            for (n = 1; n <= NR; n++) {
+                line = lines[n]
+                if (n >= s && n <= e) {
+                    if (key && n > key && n <= vend && is_drop(line)) continue
+                    if (n == key) {
+                        if (nadd) { print pi "volumes:"; printf "%s", add; continue }
+                        if (!commented && kept == 0) { print pi "# volumes:"; continue }
+                    }
+                }
+                print line
+                if (n == e && nadd && !key) { print pi "volumes:"; printf "%s", add }
+            }
+        }
+    ' "$compose" > "$out" || { rm -f "$out"; return 1; }
+    cat "$out" > "$compose" || { rm -f "$out"; return 1; }
+    rm -f "$out"
+}
+
 get_service_property_indentation() {
     local compose_file="$1"
     local base_indent=$(get_indentation_from_compose "$compose_file")
@@ -4190,62 +4401,130 @@ check_editor() {
     fi
 }
 
-xray_log_out() {
+# Where the node writes Xray's output.
+#   node >= 2.8.0 (s6-overlay): s6-rc service "xray" runs rw-core with
+#     `exec 2>&1`, and the "xray-log" consumer runs
+#     `s6-log -b n0 s10485760 /var/log/xray` — stdout and stderr go to ONE
+#     file, /var/log/xray/current, rotated at 10 MB with no archives kept.
+#     (The image's own `xlogs` / `xerrors` helpers both tail that file.)
+#   node < 2.8.0 (supervisord): /var/log/supervisor/xray.out.log and
+#     /var/log/supervisor/xray.err.log.
+# Prints "s6 <file>" or "supervisor <out> <err>"; returns 1 if neither exists.
+XRAY_S6_LOG="/var/log/xray/current"
+XRAY_SUPERVISOR_OUT_LOG="/var/log/supervisor/xray.out.log"
+XRAY_SUPERVISOR_ERR_LOG="/var/log/supervisor/xray.err.log"
+detect_xray_log_layout() {
+    if docker exec "$APP_NAME" test -f "$XRAY_S6_LOG" 2>/dev/null \
+        || docker exec "$APP_NAME" test -d /var/log/xray 2>/dev/null; then
+        # s6 image (the dir exists even before Xray writes its first line)
+        echo "s6 $XRAY_S6_LOG"
+    elif docker exec "$APP_NAME" test -d /var/log/supervisor 2>/dev/null; then
+        echo "supervisor $XRAY_SUPERVISOR_OUT_LOG $XRAY_SUPERVISOR_ERR_LOG"
+    else
+        return 1
+    fi
+}
+
+# Lines that are warnings/errors in Xray's text log ("[Warning]", "[Error]")
+# plus Go panics/fatal exits, which have no level tag.
+XRAY_ERROR_PATTERN='\[(Error|Warning)\]|^panic:|^fatal error:|^goroutine [0-9]+ \['
+
+xray_logs_preflight() {
     if ! is_remnanode_installed; then
         colorized_echo red "RemnaNode not installed!"
         exit 1
     fi
     detect_compose
-
     if ! is_remnanode_up; then
         colorized_echo red "RemnaNode is not running. Start it first with 'remnanode up'"
         exit 1
     fi
+}
 
-    # Check if log file exists
-    if ! docker exec $APP_NAME test -f /var/log/supervisor/xray.out.log 2>/dev/null; then
-        colorized_echo yellow "⚠️  Xray output log file not found yet."
-        colorized_echo gray "   The log file will be created when Xray generates output."
+xray_log_out() {
+    xray_logs_preflight
+
+    local layout file
+    if ! layout=$(detect_xray_log_layout); then
+        colorized_echo yellow "⚠️  Xray log location not found in the container."
+        colorized_echo gray "   Check container logs instead: $APP_NAME logs"
+        return 0
+    fi
+    set -- $layout
+    file="$2"
+
+    if ! docker exec "$APP_NAME" test -f "$file" 2>/dev/null; then
+        colorized_echo yellow "⚠️  Xray log file not found yet ($file)."
+        colorized_echo gray "   It is created when Xray writes its first line."
         colorized_echo gray "   Try again later or check container logs: $APP_NAME logs"
         return 0
     fi
 
-    colorized_echo blue "📤 Following Xray output logs (Ctrl+C to exit)..."
+    if [ "$1" = "s6" ]; then
+        colorized_echo blue "📤 Following Xray logs — output and errors in one file (Ctrl+C to exit)..."
+        colorized_echo gray "   $file (rotated at 10 MB). Errors only: $APP_NAME xray-log-err"
+    else
+        colorized_echo blue "📤 Following Xray output logs (Ctrl+C to exit)..."
+    fi
     echo
-    docker exec -it $APP_NAME tail -n 100 -f /var/log/supervisor/xray.out.log
+    docker exec -it "$APP_NAME" tail -n 100 -f "$file"
 }
 
 xray_log_err() {
-    if ! is_remnanode_installed; then
-        colorized_echo red "RemnaNode not installed!"
-        exit 1
-    fi
-    
-    detect_compose
- 
-    if ! is_remnanode_up; then
-        colorized_echo red "RemnaNode is not running. Start it first with 'remnanode up'"
-        exit 1
-    fi
+    xray_logs_preflight
 
-    # Check if log file exists
-    if ! docker exec $APP_NAME test -f /var/log/supervisor/xray.err.log 2>/dev/null; then
-        colorized_echo yellow "⚠️  Xray error log file not found yet."
-        colorized_echo gray "   The log file will be created when Xray generates errors."
-        colorized_echo green "   ✅ No errors is good news!"
+    local layout
+    if ! layout=$(detect_xray_log_layout); then
+        colorized_echo yellow "⚠️  Xray log location not found in the container."
+        colorized_echo gray "   Check container logs instead: $APP_NAME logs"
+        return 0
+    fi
+    set -- $layout
+
+    if [ "$1" = "supervisor" ]; then
+        local file="$3"
+        if ! docker exec "$APP_NAME" test -f "$file" 2>/dev/null; then
+            colorized_echo yellow "⚠️  Xray error log file not found yet."
+            colorized_echo gray "   The log file will be created when Xray generates errors."
+            colorized_echo green "   ✅ No errors is good news!"
+            return 0
+        fi
+        local log_size
+        log_size=$(docker exec "$APP_NAME" stat -c%s "$file" 2>/dev/null || echo "0")
+        if [ "$log_size" = "0" ]; then
+            colorized_echo green "✅ Xray error log is empty - no errors recorded!"
+            return 0
+        fi
+        colorized_echo blue "📥 Following Xray error logs (Ctrl+C to exit)..."
+        echo
+        docker exec -it "$APP_NAME" tail -n 100 -f "$file"
         return 0
     fi
 
-    # Check if log file is empty
-    local log_size=$(docker exec $APP_NAME stat -c%s /var/log/supervisor/xray.err.log 2>/dev/null || echo "0")
-    if [ "$log_size" = "0" ]; then
-        colorized_echo green "✅ Xray error log is empty - no errors recorded!"
+    # s6: one combined file — show only warning/error lines from it
+    local file="$2"
+    if ! docker exec "$APP_NAME" test -f "$file" 2>/dev/null; then
+        colorized_echo yellow "⚠️  Xray log file not found yet ($file)."
+        colorized_echo green "   ✅ Nothing logged, so no errors either."
         return 0
     fi
 
-    colorized_echo blue "📥 Following Xray error logs (Ctrl+C to exit)..."
+    local recent
+    recent=$(docker exec "$APP_NAME" cat "$file" 2>/dev/null | grep -E "$XRAY_ERROR_PATTERN" | tail -n 100) || true
+    if [ -z "$recent" ]; then
+        colorized_echo green "✅ No warnings or errors in the current Xray log."
+        colorized_echo gray "   Following new ones (Ctrl+C to exit)..."
+    else
+        colorized_echo blue "📥 Xray warnings/errors from $file, then following new ones (Ctrl+C to exit)..."
+        echo
+        printf '%s\n' "$recent"
+    fi
     echo
-    docker exec -it $APP_NAME tail -n 100 -f /var/log/supervisor/xray.err.log
+    # -t (no -i): Ctrl+C closes the pty, so tail inside the container exits too.
+    # sed -u strips the CR the pty adds without block-buffering (tr would hold
+    # lines back until 4 KB accumulate); the filter runs on the host (GNU tools).
+    docker exec -t "$APP_NAME" tail -n 0 -f "$file" \
+        | sed -u 's/\r$//' | grep --line-buffered -E "$XRAY_ERROR_PATTERN" || true
 }
 
 edit_command() {
@@ -4262,6 +4541,7 @@ edit_command() {
 edit_env_command() {
     detect_os
     check_editor
+    secure_env_files
     
     local env_type=$(check_env_configuration)
     
@@ -4296,6 +4576,7 @@ edit_env_command() {
         
         if [[ $create_choice =~ ^[Yy]$ ]]; then
             colorized_echo blue "Creating .env file template..."
+            prepare_secret_file "$ENV_FILE"
             cat > "$ENV_FILE" <<EOL
 ### NODE ###
 NODE_PORT=3000
@@ -4368,6 +4649,7 @@ ports_command() {
     # Show connection info
     echo
     echo -e "\033[1;37m📋 Connection Info:\033[0m"
+    resolve_node_ip
     printf "   \033[38;5;15m%-22s\033[0m \033[38;5;117m%s:%s\033[0m\n" "Node Address:" "$NODE_IP" "${node_port:-3000}"
     
     echo
@@ -4689,8 +4971,8 @@ usage() {
 
     echo -e "\033[1;37m📊 Monitoring & Logs:\033[0m"
     printf "   \033[38;5;244m%-18s\033[0m %s\n" "logs" "📋 View container logs"
-    printf "   \033[38;5;244m%-18s\033[0m %s\n" "xray-log-out" "📤 View Xray output logs"
-    printf "   \033[38;5;244m%-18s\033[0m %s\n" "xray-log-err" "📥 View Xray error logs"
+    printf "   \033[38;5;244m%-18s\033[0m %s\n" "xray-log-out" "📤 View Xray logs (all output)"
+    printf "   \033[38;5;244m%-18s\033[0m %s\n" "xray-log-err" "📥 View Xray warnings and errors"
     printf "   \033[38;5;244m%-18s\033[0m %s\n" "setup-logs" "🗂️  Setup log rotation"
     echo
 
@@ -4731,6 +5013,7 @@ usage() {
         fi
         if [ -n "$node_port" ]; then
             echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 55))\033[0m"
+            resolve_node_ip
             echo -e "\033[1;37m🌐 Node Access:\033[0m \033[38;5;117m$NODE_IP:$node_port\033[0m"
         fi
     fi
@@ -4899,6 +5182,7 @@ main_menu() {
                 if [ -n "$node_port" ]; then
                     echo
                     echo -e "\033[1;37m🌐 Connection Information:\033[0m"
+                    resolve_node_ip
                     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;117m%s\033[0m\n" "IP Address:" "$NODE_IP"
                     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;117m%s\033[0m\n" "Port:" "$node_port"
                     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;117m%s:%s\033[0m\n" "Full URL:" "$NODE_IP" "$node_port"
@@ -4978,8 +5262,8 @@ main_menu() {
         echo -e "\033[1;37m📊 Monitoring & Logs:\033[0m"
         echo -e "   \033[38;5;15m6)\033[0m 📊 Show node status"
         echo -e "   \033[38;5;15m7)\033[0m 📋 View container logs"
-        echo -e "   \033[38;5;15m8)\033[0m 📤 View Xray output logs"
-        echo -e "   \033[38;5;15m9)\033[0m 📥 View Xray error logs"
+        echo -e "   \033[38;5;15m8)\033[0m 📤 View Xray logs (all output)"
+        echo -e "   \033[38;5;15m9)\033[0m 📥 View Xray warnings and errors"
         echo
         echo -e "\033[1;37m⚙️  Updates & Configuration:\033[0m"
         echo -e "   \033[38;5;15m10)\033[0m 🔄 Update RemnaNode"
@@ -5043,17 +5327,33 @@ main_menu() {
     done
 }
 
+# `<command> --help`: commands with their own option help print it; everything
+# else is documented in the general usage screen.
+show_command_help() {
+    case "$1" in
+        up) up_command --help ;;
+        restart) restart_command --help ;;
+        logs) logs_command --help ;;
+        *) usage ;;
+    esac
+}
+
+if [ "$SHOW_COMMAND_HELP" = "true" ]; then
+    show_command_help "$COMMAND"
+    exit 0
+fi
+
 # Главная обработка команд
 case "${COMMAND:-menu}" in
     install) install_command ;;
     install-script) install_script_command ;;
     uninstall) uninstall_command ;;
     uninstall-script) uninstall_script_command ;;
-    up) up_command ;;
+    up) up_command "${COMMAND_ARGS[@]}" ;;
     down) down_command ;;
-    restart) restart_command ;;
+    restart) restart_command "${COMMAND_ARGS[@]}" ;;
     status) status_command ;;
-    logs) logs_command ;;
+    logs) logs_command "${COMMAND_ARGS[@]}" ;;
     xray-log-out) xray_log_out ;;
     xray-log-err) xray_log_err ;;
     update) update_command ;;
