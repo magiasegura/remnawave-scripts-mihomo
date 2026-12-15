@@ -781,10 +781,12 @@ xray_rollback() {
 }
 
 xray_edit_compose() {
-    local mode="$1" temporary
+    local mode="$1" temporary=/dev/null
     [ -f "$COMPOSE_FILE" ] || return 1
-    temporary=$(mktemp "${COMPOSE_FILE}.xray.XXXXXX") || return 1
-    cp -p "$COMPOSE_FILE" "$temporary" || { rm -f "$temporary"; return 1; }
+    if [ "$mode" != check ]; then
+        temporary=$(mktemp "${COMPOSE_FILE}.xray.XXXXXX") || return 1
+        cp -p "$COMPOSE_FILE" "$temporary" || { rm -f "$temporary"; return 1; }
+    fi
     # shortcut: block YAML with short volume entries only; reject other forms until a YAML parser is available.
     if ! awk -v mode="$mode" -v app="$APP_NAME" -v data="$DATA_DIR" \
         -v geoip="$(test -f "$DATA_DIR/geoip.dat" && echo yes)" \
@@ -810,12 +812,20 @@ xray_edit_compose() {
                     current++; starts[current]=i; ends[current]=NR
                 } else if (current) {
                     if (line ~ /^ +container_name:/ && value(line)==app) named[current]=1
-                    if (line ~ /^ +image:/ && value(line) ~ /(^|\/)remnawave\/node(:|@|$)/) image[current]=1
+                    if (line ~ /^ +image:/) {
+                        image_name=value(line)
+                        if (image_name ~ /(^|\/)remnawave\/node(:|@|$)/) image[current]=1
+                        if (image_name ~ /(^|\/)remnawave\/backend(:|@|$)/) panel[current]=1
+                    }
                 }
             }
             for (n=1; n<=current; n++) if (named[n]) { target=n; matches++ }
             if (!matches) for (n=1; n<=current; n++) if (image[n]) { target=n; matches++ }
             if (matches!=1) fail("expected exactly one node service; use a unique container_name")
+            if (mode=="check") {
+                if (panel[target]) fail("selected service is the Remnawave panel")
+                exit 0
+            }
             start=starts[target]; end=ends[target]; prop=level+2
             for (i=start+1; i<=end; i++) if (lines[i] ~ /^ +[A-Za-z0-9_-]+:/) {
                 if (!foundprop || indent(lines[i])<prop) prop=indent(lines[i])
@@ -851,10 +861,10 @@ xray_edit_compose() {
                 if (i<=NR && !(vs && i>=vs && i<=ve)) print lines[i]
             }
         }' "$COMPOSE_FILE" > "$temporary"; then
-        rm -f "$temporary"
+        [ "$mode" = check ] || rm -f "$temporary"
         return 1
     fi
-    mv -f "$temporary" "$COMPOSE_FILE"
+    [ "$mode" = check ] || mv -f "$temporary" "$COMPOSE_FILE"
 }
 
 xray_check_running() {
@@ -4158,8 +4168,12 @@ node_compose_edit_volumes() {
             key = 0; commented = 0
             for (n = s; n <= e; n++) {
                 t = trimmed(lines[n])
-                if (t == pi "volumes:") { key = n; break }
-                if (t ~ ("^" pi "#[[:space:]]*volumes:$")) { key = n; commented = 1; break }
+                if (t ~ ("^" pi "volumes:[[:space:]]*(#.*)?$")) {
+                    key = n; commented = 0; break
+                }
+                if (!key && t ~ ("^" pi "#[[:space:]]*volumes:[[:space:]]*(#.*)?$")) {
+                    key = n; commented = 1
+                }
             }
             # The list under the key ends at the next line indented like a
             # service property (or less). Only items inside it are dropped,
@@ -4182,8 +4196,12 @@ node_compose_edit_volumes() {
                 if (n >= s && n <= e) {
                     if (key && n > key && n <= vend && is_drop(line)) continue
                     if (n == key) {
-                        if (nadd) { print pi "volumes:"; printf "%s", add; continue }
-                        if (!commented && kept == 0) { print pi "# volumes:"; continue }
+                        if (nadd && commented) sub(/#[[:space:]]*/, "", line)
+                        if (nadd) { print line; printf "%s", add; continue }
+                        if (!commented && kept == 0) {
+                            sub(/volumes:/, "# volumes:", line)
+                            print line; continue
+                        }
                     }
                 }
                 print line

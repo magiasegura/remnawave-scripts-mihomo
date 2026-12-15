@@ -70,16 +70,17 @@ identify_the_operating_system_and_architecture() {
     fi
 }
 
-# Find RemnaNode directory. Only a directory whose docker-compose.yml runs the
-# remnawave/node image is accepted, so the panel's /opt/remnawave (or any other
-# *remna* project) is never edited by mistake. REMNANODE_DIR may be preset.
+# Automatic discovery requires the standard image. For an explicit directory,
+# use the same service selection as the editor, including custom images.
 find_remnanode_directory() {
     if [ -n "$REMNANODE_DIR" ]; then
-        if is_node_compose_file "$REMNANODE_DIR/docker-compose.yml"; then
+        local COMPOSE_FILE="$REMNANODE_DIR/docker-compose.yml" APP_NAME
+        APP_NAME=$(basename "$REMNANODE_DIR")
+        if xray_edit_compose check; then
             colorized_echo green "Using RemnaNode directory: $REMNANODE_DIR"
             return 0
         fi
-        colorized_echo red "$REMNANODE_DIR/docker-compose.yml does not use the remnawave/node image"
+        colorized_echo red "Could not identify the RemnaNode service in $COMPOSE_FILE"
         exit 1
     fi
 
@@ -260,10 +261,12 @@ xray_rollback() {
 }
 
 xray_edit_compose() {
-    local mode="$1" temporary
+    local mode="$1" temporary=/dev/null
     [ -f "$COMPOSE_FILE" ] || return 1
-    temporary=$(mktemp "${COMPOSE_FILE}.xray.XXXXXX") || return 1
-    cp -p "$COMPOSE_FILE" "$temporary" || { rm -f "$temporary"; return 1; }
+    if [ "$mode" != check ]; then
+        temporary=$(mktemp "${COMPOSE_FILE}.xray.XXXXXX") || return 1
+        cp -p "$COMPOSE_FILE" "$temporary" || { rm -f "$temporary"; return 1; }
+    fi
     # shortcut: block YAML with short volume entries only; reject other forms until a YAML parser is available.
     if ! awk -v mode="$mode" -v app="$APP_NAME" -v data="$DATA_DIR" \
         -v geoip="$(test -f "$DATA_DIR/geoip.dat" && echo yes)" \
@@ -289,12 +292,20 @@ xray_edit_compose() {
                     current++; starts[current]=i; ends[current]=NR
                 } else if (current) {
                     if (line ~ /^ +container_name:/ && value(line)==app) named[current]=1
-                    if (line ~ /^ +image:/ && value(line) ~ /(^|\/)remnawave\/node(:|@|$)/) image[current]=1
+                    if (line ~ /^ +image:/) {
+                        image_name=value(line)
+                        if (image_name ~ /(^|\/)remnawave\/node(:|@|$)/) image[current]=1
+                        if (image_name ~ /(^|\/)remnawave\/backend(:|@|$)/) panel[current]=1
+                    }
                 }
             }
             for (n=1; n<=current; n++) if (named[n]) { target=n; matches++ }
             if (!matches) for (n=1; n<=current; n++) if (image[n]) { target=n; matches++ }
             if (matches!=1) fail("expected exactly one node service; use a unique container_name")
+            if (mode=="check") {
+                if (panel[target]) fail("selected service is the Remnawave panel")
+                exit 0
+            }
             start=starts[target]; end=ends[target]; prop=level+2
             for (i=start+1; i<=end; i++) if (lines[i] ~ /^ +[A-Za-z0-9_-]+:/) {
                 if (!foundprop || indent(lines[i])<prop) prop=indent(lines[i])
@@ -330,10 +341,10 @@ xray_edit_compose() {
                 if (i<=NR && !(vs && i>=vs && i<=ve)) print lines[i]
             }
         }' "$COMPOSE_FILE" > "$temporary"; then
-        rm -f "$temporary"
+        [ "$mode" = check ] || rm -f "$temporary"
         return 1
     fi
-    mv -f "$temporary" "$COMPOSE_FILE"
+    [ "$mode" = check ] || mv -f "$temporary" "$COMPOSE_FILE"
 }
 
 xray_check_running() {

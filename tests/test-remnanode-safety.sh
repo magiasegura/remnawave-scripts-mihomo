@@ -407,6 +407,22 @@ EOF
     printf 'services:\n  web:\n    image: nginx\n' > "$SANDBOX/nonode.yml"
     it "no remnawave/node service: the helper refuses"
     if node_compose_edit_volumes "$SANDBOX/nonode.yml" "$add" ""; then fail "edited a file without a node service"; else pass; fi
+    cat > "$SANDBOX/commented.yml" <<'EOF'
+services:
+  remnanode:
+    image: remnawave/node:latest
+    # volumes: example
+    volumes: # existing mounts
+      - /srv/shared:/data
+EOF
+    node_compose_edit_volumes "$SANDBOX/commented.yml" "$add" "$drop"
+    it "adding a mount uses the active volumes key with an inline comment"
+    assert_eq "$(grep -c '^    volumes:' "$SANDBOX/commented.yml")" 1
+    it "the volumes comment and existing mount are preserved"
+    assert_contains "$(cat "$SANDBOX/commented.yml")" $'volumes: # existing mounts\n'
+    assert_contains "$(cat "$SANDBOX/commented.yml")" "/srv/shared:/data"
+    it "the new mount was added under the active key"
+    assert_contains "$(cat "$SANDBOX/commented.yml")" "$XRAY_FILE:/usr/local/bin/xray"
     rm -f "$add" "$drop"
 fi
 
@@ -492,7 +508,7 @@ assert_eq "$(grep -c 'current_script_version' "$NODE_SCRIPT")" 0
 # N7: standalone updater only touches the node service
 # ---------------------------------------------------------------------------
 load_xray_block "$XU_SCRIPT"
-for fn in is_node_compose_file update_docker_compose create_backup restore_backup; do
+for fn in is_node_compose_file find_remnanode_directory update_docker_compose create_backup restore_backup; do
     load_function_from "$XU_SCRIPT" "$fn"
 done
 REMNANODE_DIR="$SANDBOX/xu"
@@ -538,6 +554,28 @@ it "a panel compose file is not accepted as a node install"
 is_node_compose_file "$SANDBOX/panel.yml"; assert_rc "$?" 1
 it "a node compose file is accepted"
 is_node_compose_file "$REMNANODE_DIR/docker-compose.yml"; assert_success "$?"
+
+cat > "$REMNANODE_DIR/docker-compose.yml" <<'EOF'
+services:
+  node:
+    container_name: xu
+    image: registry.example.com/custom-node:latest
+EOF
+compose=$(cat "$REMNANODE_DIR/docker-compose.yml")
+it "an explicit REMNANODE_DIR accepts a custom image by container name"
+(find_remnanode_directory >/dev/null 2>&1); assert_success "$?"
+it "checking the explicit directory leaves Compose unchanged"
+assert_eq "$(cat "$REMNANODE_DIR/docker-compose.yml")" "$compose"
+it "automatic discovery still requires the standard image"
+is_node_compose_file "$REMNANODE_DIR/docker-compose.yml"; assert_rc "$?" 1
+it "the accepted custom image can receive the Xray mount"
+(APP_NAME=xu; update_docker_compose >/dev/null 2>&1); assert_success "$?"
+assert_contains "$(cat "$REMNANODE_DIR/docker-compose.yml")" ":/usr/local/bin/xray"
+sed 's|registry.example.com/custom-node:latest|remnawave/backend:latest|' \
+    "$REMNANODE_DIR/docker-compose.yml" > "$SANDBOX/panel-with-matching-name"
+cp "$SANDBOX/panel-with-matching-name" "$REMNANODE_DIR/docker-compose.yml"
+it "an explicit directory rejects the standard panel image even when its container name matches"
+(find_remnanode_directory >/dev/null 2>&1); assert_rc "$?" 1
 
 # ---------------------------------------------------------------------------
 # xray-log-out / xray-log-err: s6-overlay (node >= 2.8.0) vs supervisord

@@ -68,14 +68,22 @@ case "$1" in
                 [ "${STUB_PGDUMP_FAIL:-0}" = "1" ] && exit 1
                 printf -- '-- PostgreSQL database dump\n-- SAFETY DUMP of current data\nCREATE TABLE users (id int);\n'
                 exit 0 ;;
-            *"ON_ERROR_STOP=on"*)
-                cat > "$SANDBOX/imported.sql"
-                [ "${STUB_IMPORT_FAIL:-0}" = "1" ] && { echo "ERROR: relation broken" >&2; exit 3; }
-                exit 0 ;;
             *"SELECT COUNT"*) echo " 5"; exit 0 ;;
             *" -i "*psql*)
-                # rollback / bot imports read the dump from stdin
-                cat > "$SANDBOX/stdin-import-$(date +%s%N).sql"
+                local_dump="$SANDBOX/stdin-import-$(date +%s%N).sql"
+                cat > "$local_dump"
+                if grep -q '^-- SAFETY DUMP' "$local_dump"; then
+                    fail_import="${STUB_ROLLBACK_SQL_FAIL:-0}"
+                elif [[ "$*" == *"ON_ERROR_STOP=on"* ]]; then
+                    mv "$local_dump" "$SANDBOX/imported.sql"
+                    fail_import="${STUB_IMPORT_FAIL:-0}"
+                else
+                    fail_import=0
+                fi
+                if [ "$fail_import" = 1 ]; then
+                    echo "ERROR: relation broken" >&2
+                    [[ "$*" != *"ON_ERROR_STOP=on"* ]] || exit 3
+                fi
                 exit 0 ;;
             *) exit 0 ;;
         esac ;;
@@ -118,7 +126,7 @@ APP_PORT=3000'
 setup_restore_case() {
     setup_sandbox
     install_restore_stubs
-    unset STUB_IMPORT_FAIL STUB_PGDUMP_FAIL STUB_TAR_EXTRACT_FAIL STUB_INTEGRITY STUB_VERSION_RC STUB_CONTAINERS
+    unset STUB_IMPORT_FAIL STUB_ROLLBACK_SQL_FAIL STUB_PGDUMP_FAIL STUB_TAR_EXTRACT_FAIL STUB_INTEGRITY STUB_VERSION_RC STUB_CONTAINERS
     OPT="$SANDBOX/opt"
     TARGET="$OPT/remnawave"
     export RESTORE_SAFETY_DIR="$SANDBOX/restore_backups"
@@ -432,6 +440,16 @@ it "restore.sh: the stopped services are started again after the rollback"
 assert_contains "$(tail -1 "$DOCKER_LOG")" "compose up -d"
 it "restore.sh: the extracted dump is removed on failure too"
 assert_file_missing "$TARGET/db_backup.sql"
+teardown_sandbox
+
+setup_restore_sh_case
+export STUB_IMPORT_FAIL=1 STUB_ROLLBACK_SQL_FAIL=1
+run_restore_sh 2
+it "restore.sh: reports a SQL error while importing the safety dump"
+assert_contains "$OUT" "Could not put the previous database back"
+it "restore.sh: keeps the panel stopped when the safety dump import fails"
+assert_contains "$OUT" "Panel services left stopped"
+assert_contains "$(tail -1 "$DOCKER_LOG")" "psql"
 teardown_sandbox
 
 setup_restore_sh_case
