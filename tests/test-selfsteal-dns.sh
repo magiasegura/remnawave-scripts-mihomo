@@ -14,6 +14,17 @@ load_function() {
     eval "$code"
 }
 for fn in load_cloudflare_credentials run_cloudflare_acme update_cloudflare_certificate_files save_cloudflare_settings load_dns_settings issue_cloudflare_certificate setup_dns_auto_renewal renew_dns_ssl_command; do load_function "$fn"; done
+# The wrapper template contains nested shell functions inside a heredoc.
+eval "$(sed -n '/^write_acme_renew_wrapper() {/,/^# Bring an existing Nginx/p' "$ROOT/selfsteal.sh")"
+ACME_WRAPPER_PATH="$sandbox/bin:$PATH"
+ACME_LOCK_FILE="$sandbox/renew.lock"
+ACME_LOG_FILE="$sandbox/renew.log"
+ACME_REDIRECT_TAG=selfsteal-acme
+SCRIPT_VERSION=test
+HTML_DIR="$sandbox/html"
+mkdir -p "$sandbox/bin"
+printf '#!/usr/bin/env bash\necho touched >> "$CALLS"\nexit 1\n' > "$sandbox/bin/iptables"
+chmod +x "$sandbox/bin/iptables"
 export APP_DIR="$sandbox/app" ACME_HOME="$sandbox/acme" CALLS="$sandbox/calls"
 export RENEW_SSL_DIR="$APP_DIR/ssl"
 export CF_FIXTURE_MODE=ok
@@ -44,6 +55,11 @@ iptables() { echo 'FAIL: DNS-01 touched iptables' >&2; return 1; }
 cat > "$ACME_HOME/acme.sh" <<'SH'
 #!/usr/bin/env bash
 set -eu
+if [[ " $* " == *' -d other.example.org '* ]]; then
+    [ -z "${CF_Token:-}" ] && [ -z "${CF_Zone_ID:-}" ] || exit 1
+    printf '%s\n' "$*" >> "$CALLS"
+    exit 0
+fi
 [ "$CF_Token" = fixture-token ]
 [ "$CF_Zone_ID" = 0123456789abcdef0123456789abcdef ]
 printf '%s\n' "$*" >> "$CALLS"
@@ -137,17 +153,35 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 [ "$(grep -c 'acme-renew.sh' "$sandbox/crontab")" = 1 ]
 grep -q '/root/another-job' "$sandbox/crontab"
-! grep -q fixture-token "$APP_DIR/acme-renew.sh"
-! grep -q iptables "$APP_DIR/acme-renew.sh"
+if grep -q fixture-token "$APP_DIR/acme-renew.sh"; then exit 1; fi
 CF_FIXTURE_MODE=notdue bash "$APP_DIR/acme-renew.sh" > "$sandbox/result" 2>&1
 ! grep -q fixture-token "$sandbox/result"
 if CF_FIXTURE_MODE=partial_renew bash "$APP_DIR/acme-renew.sh" > "$sandbox/result" 2>&1; then echo 'FAIL: accepted partial automatic renewal'; exit 1; fi
 [ "$(cat "$APP_DIR/ssl/private.key")" = 'old key' ]
 [ "$(cat "$APP_DIR/ssl/fullchain.crt")" = 'old certificate' ]
+if grep -q touched "$CALLS"; then echo 'FAIL: DNS renewal touched firewall'; exit 1; fi
 echo 'PASS: daily DNS renewal accepts not-due status, preserves other cron jobs and never changes firewall rules'
 echo 'PASS: partial automatic renewal restores the previously served certificate pair'
 
 printf 'SELF_STEAL_DOMAIN=reality.example.com\n' > "$APP_DIR/.env"
+# Simulate a previous Nginx installation that already replaced acme.sh --cron.
+setup_ssl_auto_renewal true
+printf '17 3 * * * %s/acme-renew.sh\n' "$APP_DIR" > "$sandbox/crontab"
+for d in reality.example.com other.example.org; do
+    mkdir -p "$ACME_HOME/${d}_ecc"
+    printf "Le_CertCreateTime='123'\nLe_Webroot='dns_cf'\n" > "$ACME_HOME/${d}_ecc/$d.conf"
+done
+setup_dns_auto_renewal reality.example.com
+grep -qxF "17 3 * * * $APP_DIR/acme-renew.sh" "$sandbox/crontab"
+: > "$CALLS"
+CF_FIXTURE_MODE=notdue bash "$APP_DIR/acme-renew.sh"
+[ "$(grep -c ' -d reality.example.com' "$CALLS")" = 1 ]
+[ "$(grep -c ' -d other.example.org' "$CALLS")" = 1 ]
+: > "$CALLS"
+if CF_FIXTURE_MODE=failure bash "$APP_DIR/acme-renew.sh" 2>/dev/null; then exit 1; fi
+grep -q ' -d other.example.org' "$CALLS"
+echo 'PASS: switching to DNS renews other domains once without exposing credentials, even on DNS failure'
+
 CF_FIXTURE_MODE=notdue
 renew_dns_ssl_command > "$sandbox/result" 2>&1
 CF_FIXTURE_MODE=ok
@@ -178,6 +212,10 @@ grep -q 'ssl_certificate.*fullchain.crt' "$APP_DIR/conf.d/selfsteal.conf"
 echo 'PASS: both Caddy and Nginx use issued certificates without embedding Cloudflare credentials in their configuration'
 
 load_function acme_migrate_nginx_install
+printf '#!/bin/bash\nACME_DNS_CREDENTIALS=/old/path\n' > "$APP_DIR/acme-renew.sh"
+( id() { echo 0; }; acme_migrate_nginx_install true )
+grep -qx 'DNS_DOMAIN=reality.example.com' "$APP_DIR/acme-renew.sh"
+echo 'PASS: existing single-domain DNS renewal upgrades on menu startup'
 (
     id() { echo 0; }
     acme_lock() { echo 'FAIL: webroot migration started for DNS-01' >&2; exit 1; }

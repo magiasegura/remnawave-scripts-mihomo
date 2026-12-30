@@ -217,7 +217,8 @@ STUB
     cat > "$bin/crontab" <<'STUB'
 #!/usr/bin/env bash
 case "${1:-}" in
-    -l) [ -f "$SANDBOX/crontab" ] || { echo "no crontab for root" >&2; exit 1; }; cat "$SANDBOX/crontab" ;;
+    -l) if [ -n "${STUB_CRON_READ_ERROR:-}" ]; then echo "$STUB_CRON_READ_ERROR" >&2; exit 1; fi
+        [ -f "$SANDBOX/crontab" ] || { echo "no crontab for root" >&2; exit 1; }; cat "$SANDBOX/crontab" ;;
     -) cat > "$SANDBOX/crontab" ;;
     -r) rm -f "$SANDBOX/crontab" ;;
 esac
@@ -819,6 +820,43 @@ assert_files_identical "$SANDBOX/crontab" "$SANDBOX/crontab.before"
 remove_acme_renew_cron "$APP_DIR/acme-renew.sh"
 it "crontab: uninstall removes only the wrapper line"
 assert_eq "$(cat "$SANDBOX/crontab")" "$(grep -vF "$APP_DIR/acme-renew.sh" "$SANDBOX/crontab.before")"
+
+setup
+setup_ssl_auto_renewal true > /dev/null 2>&1
+it "explicitly absent crontab permits initial setup"
+assert_contains "$(cat "$SANDBOX/crontab")" "$APP_DIR/acme-renew.sh"
+echo '@daily backup' >> "$SANDBOX/crontab"
+cp "$SANDBOX/crontab" "$SANDBOX/before"
+cp "$APP_DIR/acme-renew.sh" "$SANDBOX/wrapper.before"
+export STUB_CRON_READ_ERROR='permission denied'
+for mode in http dns; do
+    if [ "$mode" = dns ]; then
+        ACME_DNS_CREDENTIALS="$SANDBOX/credentials"
+        setup_dns_auto_renewal example.com > /dev/null 2>&1; rc=$?
+    else
+        setup_ssl_auto_renewal true > /dev/null 2>&1; rc=$?
+    fi
+    it "$mode: a failed read aborts scheduling"
+    assert_rc "$rc" 1
+    it "$mode: crontab and wrapper survive a failed read"
+    assert_files_identical "$SANDBOX/crontab" "$SANDBOX/before"
+    assert_files_identical "$APP_DIR/acme-renew.sh" "$SANDBOX/wrapper.before"
+done
+unset STUB_CRON_READ_ERROR
+
+setup
+nginx_install
+make_conf example.com example.com_ecc alpn 10443
+put_cert example.com_ecc le
+install_pair le
+conf="$ACME_HOME/example.com_ecc/example.com.conf"
+export STUB_WEBROOT_OK=1 STUB_NGINX_RUNNING=1 STUB_LISTEN="80:nginx"
+acme_finalize_nginx example.com false > /dev/null 2>&1
+acme_migrate_nginx_install true > /dev/null 2>&1
+it "a positive loopback probe never replaces TLS-ALPN after fallback"
+assert_contains "$(cat "$conf")" "Le_Webroot='alpn'"
+it "TLS-ALPN retains its original renewal port across migration"
+assert_contains "$(cat "$conf")" "Le_TLSPort='10443'"
 
 # --- migration to webroot ----------------------------------------------------------
 

@@ -7,9 +7,9 @@
 # ║  Author:  DigneZzZ (https://github.com/DigneZzZ)               ║
 # ║  License: MIT                                                  ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=2.13.0-jm.1
+# VERSION=2.13.0-jm.2
 
-SCRIPT_VERSION="2.13.0-jm.1"
+SCRIPT_VERSION="2.13.0-jm.2"
 
 # Handle @ prefix for consistency with other scripts
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -1009,7 +1009,7 @@ configure_remnanode_socket() {
 #                                 -> --alpn --tlsport P (never together with
 #                                    --standalone) behind a temporary, tagged
 #                                    443 -> P REDIRECT
-# Once Nginx is up, standalone/ALPN certificates are switched to webroot, so
+# Once Nginx is up, standalone certificates are switched to webroot, so
 # renewals neither stop Nginx nor touch Xray's port 443.
 
 # Listening TCP sockets on a port, as ss prints them (empty when free)
@@ -2032,17 +2032,7 @@ issue_cloudflare_certificate() {
 }
 
 setup_dns_auto_renewal() {
-    local domain="$1" wrapper="$APP_DIR/acme-renew.sh" temporary entries
-    temporary=$(mktemp "$APP_DIR/.acme-renew.XXXXXX") || return 1
-    {
-        printf '#!/usr/bin/env bash\nset -eu\n'
-        printf 'APP_DIR=%q\nACME_HOME=%q\nACME_DNS_CREDENTIALS=%q\n' "$APP_DIR" "$ACME_HOME" "$(readlink -f "$ACME_DNS_CREDENTIALS")"
-        declare -f load_cloudflare_credentials run_cloudflare_acme update_cloudflare_certificate_files
-        printf 'rc=0\nupdate_cloudflare_certificate_files "$APP_DIR/ssl" --renew --ecc -d %q || rc=$?\n[ "$rc" = 0 ] || [ "$rc" = 2 ]\n' "$domain"
-    } > "$temporary"
-    chmod 700 "$temporary" && mv -fT "$temporary" "$wrapper" || { rm -f "$temporary"; return 1; }
-    entries=$(crontab -l 2>/dev/null || true)
-    { printf '%s\n' "$entries" | grep -Fv "$wrapper" || true; printf '17 3 * * * %q\n' "$wrapper"; } | crontab -
+    setup_ssl_auto_renewal true "$1"
 }
 
 renew_dns_ssl_command() {
@@ -2197,7 +2187,9 @@ _acme_finalize_nginx() {
     while IFS= read -r conf; do
         acme_conf_is_ours "$conf" || continue
         method=$(acme_conf_method "$conf")
-        [ "$method" = "standalone" ] || [ "$method" = "alpn" ] || continue
+        # A loopback probe cannot prove public HTTP reachability. Preserve
+        # working TLS-ALPN renewals, including their redirect port.
+        [ "$method" = "standalone" ] || continue
         if [ -z "$probed" ]; then
             probed=failed
             for ((i = 1; i <= attempts; i++)); do
@@ -2250,7 +2242,7 @@ _acme_finalize_nginx() {
 # Write the cron wrapper (only when its content changes).
 # Sets ACME_WRAPPER_CHANGED.
 write_acme_renew_wrapper() {
-    local wrapper="$1" content tmp
+    local wrapper="$1" dns_domain="${2:-}" content tmp
     ACME_WRAPPER_CHANGED=false
     IFS= read -r -d '' content <<'WRAPPER_EOF' || true
 #!/usr/bin/env bash
@@ -2311,10 +2303,14 @@ sweep() {
     done
     return 0
 }
-trap sweep EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-sweep
+enable_redirect_cleanup() {
+    trap sweep EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    sweep
+}
+# DNS-only installations never touch firewall rules.
+if [ -z "$DNS_DOMAIN" ]; then enable_redirect_cleanup; fi
 
 conf_get() {
     grep -m1 "^$2=" "$1" 2> /dev/null | cut -d= -f2- | tr -d "'\""
@@ -2347,6 +2343,12 @@ renew() {
     note_rc "$rc"
 }
 
+if [ -n "$DNS_DOMAIN" ]; then
+    rc=0
+    update_cloudflare_certificate_files "$APP_DIR/ssl" --renew --ecc -d "$DNS_DOMAIN" || rc=$?
+    note_rc "$rc"
+fi
+
 others=()
 alpn_seen=false
 for conf in "$ACME_HOME"/*/*.conf; do
@@ -2355,6 +2357,8 @@ for conf in "$ACME_HOME"/*/*.conf; do
     domain="${dir%_ecc}"
     domain="${domain%_mldsa}"
     [ "$conf" = "$ACME_HOME/$dir/$domain.conf" ] || continue
+    # The DNS job above owns only this ECC pair. Keep other key types.
+    if [ -n "$DNS_DOMAIN" ] && [ "$dir" = "${DNS_DOMAIN}_ecc" ]; then continue; fi
     # Never issued (a failed attempt): acme.sh --cron skips these too
     [ -n "$(conf_get "$conf" Le_CertCreateTime)" ] || continue
     webroot=$(conf_get "$conf" Le_Webroot)
@@ -2362,6 +2366,7 @@ for conf in "$ACME_HOME"/*/*.conf; do
         others+=("$dir")
         continue
     fi
+    if [ "$alpn_seen" = false ] && [ -n "$DNS_DOMAIN" ]; then enable_redirect_cleanup; fi
     alpn_seen=true
     next=$(conf_get "$conf" Le_NextRenewTime)
     if [ -n "$next" ] && [ "$now" -lt "$next" ] 2> /dev/null; then
@@ -2389,7 +2394,7 @@ for conf in "$ACME_HOME"/*/*.conf; do
 done
 
 # Everything else (webroot, standalone, certificates of other tools)
-if [ "$alpn_seen" = true ]; then
+if [ "$alpn_seen" = true ] || [ -n "$DNS_DOMAIN" ]; then
     # --cron would do this first
     if [ "$(conf_get "$ACME_HOME/account.conf" AUTO_UPGRADE)" = "1" ]; then
         rc=0
@@ -2418,6 +2423,15 @@ WRAPPER_EOF
     content=${content//__LOCK__/"$ACME_LOCK_FILE"}
     content=${content//__WEBROOT__/"$HTML_DIR"}
 
+    local config='DNS_DOMAIN=' credentials functions
+    if [ -n "$dns_domain" ]; then
+        credentials=$(readlink -f "$ACME_DNS_CREDENTIALS") || return 1
+        printf -v config 'DNS_DOMAIN=%q\nAPP_DIR=%q\nACME_DNS_CREDENTIALS=%q' "$dns_domain" "$APP_DIR" "$credentials"
+        functions=$(declare -f load_cloudflare_credentials run_cloudflare_acme update_cloudflare_certificate_files) || return 1
+        config+=$'\n'"$functions"
+    fi
+    # Insert shell-quoted settings after the shebang, outside template substitution.
+    content=$'#!/usr/bin/env bash\n'"$config"$'\n'"${content#*$'\n'}"
     if [ -f "$wrapper" ] && [ "$(cat "$wrapper" 2>/dev/null)" = "${content%$'\n'}" ]; then
         chmod 700 "$wrapper" 2>/dev/null || true
         return 0
@@ -2455,6 +2469,28 @@ crontab_without_wrapper() {
     } | awk -v w="$wrapper" '/^[ \t]*#/ || !index($0, w)'
 }
 
+# Only an explicitly absent crontab is safe to treat as empty. Keep
+# diagnostics separate so warnings cannot become scheduled commands.
+read_acme_crontab() {
+    local err current rc
+    err=$(mktemp) || return 1
+    if current=$(LC_ALL=C crontab -l 2>"$err"); then
+        rm -f "$err"
+        printf '%s' "$current"
+        return 0
+    else
+        rc=$?
+    fi
+    local message
+    message=$(cat "$err")
+    rm -f "$err"
+    if [ "$rc" = 1 ] && [[ "$message" =~ ^no\ crontab\ for\ [^[:space:]]+$ ]]; then
+        return 0
+    fi
+    log_error "Cannot read crontab (exit $rc): $message" >&2
+    return 1
+}
+
 # Sets ACME_CRON_CHANGED
 install_acme_renew_cron() {
     local wrapper="$1" current="" updated
@@ -2463,8 +2499,12 @@ install_acme_renew_cron() {
         log_warning "crontab is not available - automatic renewal is not scheduled"
         return 1
     fi
-    current=$(crontab -l 2>/dev/null) || current=""
-    updated=$(crontab_with_wrapper "$current" "$wrapper")
+    current=$(read_acme_crontab) || return 1
+    if ! write_acme_renew_wrapper "$wrapper" "${2:-}"; then
+        log_error "Could not write $wrapper"
+        return 1
+    fi
+    updated=$(crontab_with_wrapper "$current" "$wrapper") || return 1
     [ "$updated" = "$current" ] && return 0
     if ! printf '%s\n' "$updated" | crontab -; then
         log_error "Could not update the crontab"
@@ -2477,13 +2517,13 @@ install_acme_renew_cron() {
 remove_acme_renew_cron() {
     local wrapper="$1" current="" updated
     command -v crontab >/dev/null 2>&1 || return 0
-    current=$(crontab -l 2>/dev/null) || return 0
-    updated=$(crontab_without_wrapper "$current" "$wrapper")
+    current=$(read_acme_crontab) || return 1
+    updated=$(crontab_without_wrapper "$current" "$wrapper") || return 1
     [ "$updated" = "$current" ] && return 0
     if [ -n "$updated" ]; then
-        printf '%s\n' "$updated" | crontab - 2>/dev/null || true
+        printf '%s\n' "$updated" | crontab - || return 1
     else
-        crontab -r 2>/dev/null || true
+        crontab -r || return 1
     fi
 }
 
@@ -2531,11 +2571,7 @@ setup_ssl_auto_renewal() {
     fi
 
     local wrapper="$APP_DIR/acme-renew.sh"
-    if ! write_acme_renew_wrapper "$wrapper"; then
-        log_error "Could not write $wrapper"
-        return 1
-    fi
-    install_acme_renew_cron "$wrapper" || return 1
+    install_acme_renew_cron "$wrapper" "${2:-}" || return 1
 
     if [ "$quiet" != true ]; then
         log_success "Auto-renewal configured: $wrapper runs daily from cron"
@@ -2549,11 +2585,19 @@ setup_ssl_auto_renewal() {
 # wrapper + crontab line, no leftover redirects, webroot renewals and the
 # Nginx reload hook. Idempotent; quiet when nothing changes.
 acme_migrate_nginx_install() {
-    # DNS-01 owns its renewal wrapper and must not migrate to webroot.
-    [ "${ACME_DNS_PROVIDER:-}" != cloudflare ] || return 0
+    [ "$(id -u)" = "0" ] || return 0
+    # Upgrade legacy single-domain DNS wrappers without touching ACME methods.
+    if [ "${ACME_DNS_PROVIDER:-}" = cloudflare ]; then
+        if [ -f "$APP_DIR/acme-renew.sh" ] && grep -q '^ACME_DNS_CREDENTIALS=' "$APP_DIR/acme-renew.sh" && ! grep -q '^DNS_DOMAIN=' "$APP_DIR/acme-renew.sh"; then
+            local dns_domain
+            dns_domain=$(sed -n 's/^SELF_STEAL_DOMAIN=//p' "$APP_DIR/.env") || return 1
+            [[ "$dns_domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]] || return 1
+            setup_dns_auto_renewal "$dns_domain" || return 1
+        fi
+        return 0
+    fi
     local quiet="${1:-true}"
     [ "$WEB_SERVER" = "nginx" ] || return 0
-    [ "$(id -u)" = "0" ] || return 0
     [ -f "$APP_DIR/docker-compose.yml" ] || return 0
     check_acme_installed || return 0
     local domain
@@ -3969,7 +4013,7 @@ EOF
             log_success "SSL certificate obtained successfully"
             
             # Setup auto-renewal
-            setup_ssl_auto_renewal
+            setup_ssl_auto_renewal || return 1
         else
             log_error "Failed to obtain SSL certificate"
             show_acme_troubleshooting "$domain"
@@ -4762,7 +4806,7 @@ install_command() {
         return 1
     fi
 
-    # Certificate from standalone/TLS-ALPN: renew through the running Nginx
+    # Certificate from standalone HTTP-01: renew through the running Nginx
     # from now on and reload it after each renewal
     if [ "$WEB_SERVER" = "nginx" ] && [ -n "$ACME_ISSUED_METHOD" ]; then
         acme_finalize_nginx "$domain" false 5 || true
@@ -5913,7 +5957,7 @@ renew_ssl_command() {
             install_acme "$domain" || return 1
             # Nginx keeps running: with it up the webroot (HTTP-01) is used
             if issue_ssl_certificate "$domain" "$APP_DIR/ssl" "false" "true"; then
-                setup_ssl_auto_renewal
+                setup_ssl_auto_renewal || return 1
                 acme_finalize_nginx "$domain" || true
                 nginx_apply_certificate
                 echo
@@ -6383,16 +6427,16 @@ uninstall_command() {
     fi
     
     echo
-    log_info "Stopping services..."
-    stop_services
-    
-    if [ "$WEB_SERVER" = "nginx" ]; then
+    if [ "$WEB_SERVER" = "nginx" ] || [ "${ACME_DNS_PROVIDER:-}" = cloudflare ]; then
         # The renewal wrapper lives in APP_DIR: drop its cron line (only that one)
-        remove_acme_renew_cron "$APP_DIR/acme-renew.sh"
+        remove_acme_renew_cron "$APP_DIR/acme-renew.sh" || return 1
         if check_acme_installed; then
             "$ACME_HOME/acme.sh" --install-cronjob >/dev/null 2>&1 || true
         fi
     fi
+
+    log_info "Stopping services..."
+    stop_services
 
     log_info "Removing files..."
     rm -rf "${APP_DIR:?}"
