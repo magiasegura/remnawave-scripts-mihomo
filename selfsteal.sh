@@ -7,9 +7,9 @@
 # ║  Author:  DigneZzZ (https://github.com/DigneZzZ)               ║
 # ║  License: MIT                                                  ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=2.13.0-jm.3
+# VERSION=2.13.0-jm.4
 
-SCRIPT_VERSION="2.13.0-jm.3"
+SCRIPT_VERSION="2.13.0-jm.4"
 
 # Handle @ prefix for consistency with other scripts
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -2032,7 +2032,7 @@ issue_cloudflare_certificate() {
 }
 
 setup_dns_auto_renewal() {
-    setup_ssl_auto_renewal true "$1"
+    setup_ssl_auto_renewal true "$1" "${2:-install}"
 }
 
 renew_dns_ssl_command() {
@@ -2053,7 +2053,7 @@ renew_dns_ssl_command() {
         [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || return "$rc"
         save_cloudflare_settings || return 1
     fi
-    setup_dns_auto_renewal "$domain" || return 1
+    setup_dns_auto_renewal "$domain" "${2:-migrate}" || return 1
     log_success 'Cloudflare DNS-01 certificate renewal completed'
 }
 
@@ -2101,7 +2101,7 @@ configure_dns01_command() {
     (
         ACME_DNS_PROVIDER=cloudflare
         ACME_DNS_CREDENTIALS="$credentials"
-        renew_dns_ssl_command
+        renew_dns_ssl_command false install
     ) || rc=$?
     if [ -f "$APP_DIR/.dns01-credentials" ]; then
         ACME_DNS_CREDENTIALS=''
@@ -2445,8 +2445,8 @@ WRAPPER_EOF
     return 0
 }
 
-# Match only direct invocations. A path in an argument, a comment or a
-# different ACME home does not identify a job managed by this installation.
+# Match the scheduled command, never an argument to cp, echo or another tool.
+# Parse common Bash launchers and output redirects without evaluating shell text.
 filter_acme_crontab() {
     local current="$1" wrapper="$2" action="$3"
     printf '%s' "$current" | awk -v w="$wrapper" -v h="$ACME_HOME" -v action="$action" '
@@ -2454,26 +2454,49 @@ filter_acme_crontab() {
             gsub(/["\047]/, "", s)
             return s
         }
-        function end_of_job(i) {
-            # Allow the usual acme.sh output redirections and a trailing comment.
-            if ($i == ">" && $(i + 1) == "/dev/null") i += 2
-            else if ($i == ">/dev/null") i++
-            if ($i == "2>&1") i++
-            return i > NF || $i ~ /^#/
+        function redirects_only(i,    tail) {
+            for (; i <= NF; i++) tail = tail $i " "
+            while (tail != "" && tail !~ /^#/) {
+                if (!sub(/^([12]?>>?|&>>?) *(&[12]|"[^"]+"|\047[^\047]+\047|[^ ;|&<>]+) +/, "", tail))
+                    return 0
+            }
+            return 1
         }
-        /^[ \t]*(#|$)/ || /^[ \t]*[A-Za-z_][A-Za-z_0-9]*[ \t]*=/ { print; next }
+        function job(    cmd) {
+            if ($1 ~ /^@/) cmd = 2
+            else if ($1 ~ /^[0-9*]/ && NF >= 6) cmd = 6
+            else return ""
+            if ($cmd == "/usr/bin/env" && $(cmd + 1) == "bash") cmd++
+            if (unquote($cmd) ~ /^(\/(usr\/)?bin\/)?bash$/) cmd++
+            if (unquote($cmd) == w && redirects_only(cmd + 1)) return "wrapper"
+            if (unquote($cmd) == h "/acme.sh" && $(cmd + 1) == "--cron" &&
+                $(cmd + 2) == "--home" && unquote($(cmd + 3)) == h &&
+                redirects_only(cmd + 4)) return "native"
+            return ""
+        }
         {
-            cmd = ($1 ~ /^@/) ? 2 : 6
-            if (unquote($cmd) == w && end_of_job(cmd + 1)) {
-                if (action == "install" && !kept) { print; kept = 1 }
+            original = $0
+            commented = sub(/^[ \t]*#[ \t]*/, "")
+            kind = job()
+            if (action == "state") {
+                if (kind == "wrapper") {
+                    if (commented) paused = 1
+                    else active = 1
+                }
                 next
             }
-            if (action == "install" && unquote($cmd) == h "/acme.sh" &&
-                $(cmd + 1) == "--cron" && $(cmd + 2) == "--home" &&
-                unquote($(cmd + 3)) == h && end_of_job(cmd + 4)) next
-            print
+            if (commented) { print original; next }
+            if (kind == "wrapper") {
+                if (action == "install" && !kept) { print original; kept = 1 }
+                next
+            }
+            if (action == "install" && kind == "native") next
+            print original
         }
-        END { if (action == "install" && !kept) print "0 0 * * * " w }
+        END {
+            if (action == "state") print (active ? "active" : paused ? "paused" : "missing")
+            if (action == "install" && !kept) print "0 0 * * * " w
+        }
     '
 }
 
@@ -2501,24 +2524,35 @@ read_acme_crontab() {
 
 # Sets ACME_CRON_CHANGED
 install_acme_renew_cron() {
-    local wrapper="$1" current="" updated
+    local wrapper="$1" dns_domain="${2:-}" mode="${3:-install}" current="" updated
     ACME_CRON_CHANGED=false
     if ! command -v crontab >/dev/null 2>&1; then
         log_warning "crontab is not available - automatic renewal is not scheduled"
         return 1
     fi
+    local pending="$APP_DIR/.dns01-cron-pending" state
     current=$(read_acme_crontab) || return 1
-    if ! write_acme_renew_wrapper "$wrapper" "${2:-}"; then
+    if [ -n "$dns_domain" ] && [ "$mode" = migrate ] && [ ! -f "$pending" ]; then
+        state=$(filter_acme_crontab "$current" "$wrapper" state) || return 1
+        [ "$state" != paused ] || return 0
+    fi
+    if ! write_acme_renew_wrapper "$wrapper" "$dns_domain"; then
         log_error "Could not write $wrapper"
         return 1
     fi
     updated=$(filter_acme_crontab "$current" "$wrapper" install) || return 1
-    [ "$updated" = "$current" ] && return 0
-    if ! printf '%s\n' "$updated" | crontab -; then
-        log_error "Could not update the crontab"
-        return 1
+    if [ "$updated" != "$current" ]; then
+        # A failed explicit enable must be retried even with a commented job.
+        if [ -n "$dns_domain" ] && [ "$mode" = install ]; then
+            touch "$pending" || return 1
+        fi
+        if ! printf '%s\n' "$updated" | crontab -; then
+            log_error "Could not update the crontab"
+            return 1
+        fi
+        ACME_CRON_CHANGED=true
     fi
-    ACME_CRON_CHANGED=true
+    if [ -n "$dns_domain" ] && [ -f "$pending" ]; then rm -f "$pending" || return 1; fi
     return 0
 }
 
@@ -2579,7 +2613,7 @@ setup_ssl_auto_renewal() {
     fi
 
     local wrapper="$APP_DIR/acme-renew.sh"
-    install_acme_renew_cron "$wrapper" "${2:-}" || return 1
+    install_acme_renew_cron "$wrapper" "${2:-}" "${3:-install}" || return 1
 
     if [ "$quiet" != true ]; then
         log_success "Auto-renewal configured: $wrapper runs daily from cron"
@@ -2603,7 +2637,7 @@ acme_migrate_nginx_install() {
         [ -n "$ACME_DNS_CREDENTIALS" ] || return 1
         dns_domain=$(sed -n 's/^SELF_STEAL_DOMAIN=//p' "$APP_DIR/.env") || return 1
         [[ "$dns_domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]] || return 1
-        setup_dns_auto_renewal "$dns_domain" || return 1
+        setup_dns_auto_renewal "$dns_domain" migrate || return 1
         return 0
     fi
     local quiet="${1:-true}"

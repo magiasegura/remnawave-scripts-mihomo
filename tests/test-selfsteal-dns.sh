@@ -189,6 +189,8 @@ EOF
     load_function acme_migrate_nginx_install
     id() { echo 0; }
     echo 'SELF_STEAL_DOMAIN=reality.example.com' > "$APP_DIR/.env"
+    # This case represents a missing job, not a deliberately paused one.
+    sed -i '/^# 17 3 /d' "$sandbox/unrelated" "$sandbox/expected" "$tab"
     echo 'ACME_DNS_CREDENTIALS=/old/path' > "$wrapper"
     touch "$sandbox/fail-write"
     if acme_migrate_nginx_install true 2>/dev/null; then exit 1; fi
@@ -200,6 +202,46 @@ EOF
     acme_migrate_nginx_install true
     cmp "$sandbox/before-retry" "$sandbox/cron-writes"
     echo 'PASS: failed DNS migration retries scheduling and then becomes a no-op'
+
+    for command in \
+        "$wrapper >> /var/log/renew.log 2>&1" \
+        "/bin/bash $wrapper" \
+        "bash \"$wrapper\" 1>>/var/log/renew.log 2>/var/log/errors" \
+        "/usr/bin/env bash $wrapper >> \"/var/log/daily renew.log\" 2>&1"; do
+        cp "$sandbox/unrelated" "$tab"
+        echo "15 3 * * * $command" >> "$tab"
+        cp "$tab" "$sandbox/custom"
+        echo "0 0 * * * $wrapper" >> "$tab"
+        echo "20 2 * * * $ACME_HOME/acme.sh --cron --home $ACME_HOME >> /var/log/renew.log 2>&1" >> "$tab"
+        acme_migrate_nginx_install true
+        cmp "$sandbox/custom" "$tab"
+        acme_migrate_nginx_install true
+        cmp "$sandbox/custom" "$tab"
+        remove_acme_renew_cron "$wrapper"
+        cmp "$sandbox/unrelated" "$tab"
+    done
+    echo 'PASS: custom Bash launchers and log redirections survive deduplication and uninstall removes only managed jobs'
+
+    printf '  #15 3 * * * /bin/bash "%s" >> /var/log/renew.log 2>&1\n@daily backup\n' "$wrapper" > "$tab"
+    cp "$tab" "$sandbox/paused"
+    cp "$sandbox/cron-writes" "$sandbox/before-pause"
+    acme_migrate_nginx_install true
+    acme_migrate_nginx_install true
+    cmp "$sandbox/paused" "$tab"
+    CF_FIXTURE_MODE=notdue renew_dns_ssl_command
+    cmp "$sandbox/before-pause" "$sandbox/cron-writes"
+    echo 'PASS: menu migration respects a manually commented DNS job'
+
+    touch "$sandbox/fail-write"
+    if setup_dns_auto_renewal reality.example.com 2>/dev/null; then exit 1; fi
+    rm "$sandbox/fail-write"
+    acme_migrate_nginx_install true
+    grep -Fxq "0 0 * * * $wrapper" "$tab"
+    cp "$sandbox/paused" "$tab"
+    acme_migrate_nginx_install true
+    cmp "$sandbox/paused" "$tab"
+    echo 'PASS: an explicit enable retries after failure and clears its pending state'
+
 )
 setup_dns_auto_renewal reality.example.com
 setup_dns_auto_renewal reality.example.com
