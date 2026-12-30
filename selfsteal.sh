@@ -7,9 +7,9 @@
 # ║  Author:  DigneZzZ (https://github.com/DigneZzZ)               ║
 # ║  License: MIT                                                  ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=2.13.0-jm.4
+# VERSION=2.13.0-jm.5
 
-SCRIPT_VERSION="2.13.0-jm.4"
+SCRIPT_VERSION="2.13.0-jm.5"
 
 # Handle @ prefix for consistency with other scripts
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -2485,16 +2485,26 @@ filter_acme_crontab() {
                 }
                 next
             }
-            if (commented) { print original; next }
-            if (kind == "wrapper") {
-                if (action == "install" && !kept) { print original; kept = 1 }
-                next
+            # Keep each line in place: cron environment assignments affect
+            # only the jobs below them. Prefer the first custom invocation.
+            if (!commented && kind == "wrapper") {
+                if (action == "remove") next
+                generated = (NF == 6 && $1 == "0" && $2 == "0" && $3 == "*" &&
+                             $4 == "*" && $5 == "*" && $6 == w)
+                if (kept && (!was_generated || generated)) next
+                if (kept) delete lines[kept]
+                kept = NR
+                was_generated = generated
             }
-            if (action == "install" && kind == "native") next
-            print original
+            if (!commented && action == "install" && kind == "native") next
+            lines[NR] = original
         }
         END {
-            if (action == "state") print (active ? "active" : paused ? "paused" : "missing")
+            if (action == "state") {
+                print (active ? "active" : paused ? "paused" : "missing")
+                exit
+            }
+            for (i = 1; i <= NR; i++) if (i in lines) print lines[i]
             if (action == "install" && !kept) print "0 0 * * * " w
         }
     '
@@ -2530,16 +2540,18 @@ install_acme_renew_cron() {
         log_warning "crontab is not available - automatic renewal is not scheduled"
         return 1
     fi
-    local pending="$APP_DIR/.dns01-cron-pending" state
+    local pending="$APP_DIR/.dns01-cron-pending" state=""
     current=$(read_acme_crontab) || return 1
     if [ -n "$dns_domain" ] && [ "$mode" = migrate ] && [ ! -f "$pending" ]; then
         state=$(filter_acme_crontab "$current" "$wrapper" state) || return 1
-        [ "$state" != paused ] || return 0
     fi
     if ! write_acme_renew_wrapper "$wrapper" "$dns_domain"; then
         log_error "Could not write $wrapper"
         return 1
     fi
+    # Pausing stops scheduling only. The wrapper must be ready to run with
+    # the current credential path as soon as the user uncomments the job.
+    [ "$state" != paused ] || return 0
     updated=$(filter_acme_crontab "$current" "$wrapper" install) || return 1
     if [ "$updated" != "$current" ]; then
         # A failed explicit enable must be retried even with a commented job.

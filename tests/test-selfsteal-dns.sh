@@ -204,23 +204,38 @@ EOF
     echo 'PASS: failed DNS migration retries scheduling and then becomes a no-op'
 
     for command in \
+        "$wrapper" \
         "$wrapper >> /var/log/renew.log 2>&1" \
         "/bin/bash $wrapper" \
         "bash \"$wrapper\" 1>>/var/log/renew.log 2>/var/log/errors" \
         "/usr/bin/env bash $wrapper >> \"/var/log/daily renew.log\" 2>&1"; do
-        cp "$sandbox/unrelated" "$tab"
-        echo "15 3 * * * $command" >> "$tab"
-        cp "$tab" "$sandbox/custom"
-        echo "0 0 * * * $wrapper" >> "$tab"
-        echo "20 2 * * * $ACME_HOME/acme.sh --cron --home $ACME_HOME >> /var/log/renew.log 2>&1" >> "$tab"
-        acme_migrate_nginx_install true
-        cmp "$sandbox/custom" "$tab"
-        acme_migrate_nginx_install true
-        cmp "$sandbox/custom" "$tab"
-        remove_acme_renew_cron "$wrapper"
-        cmp "$sandbox/unrelated" "$tab"
+        for order in custom-first default-first; do
+            cp "$sandbox/unrelated" "$tab"
+            if [ "$order" = default-first ]; then echo "0 0 * * * $wrapper" >> "$tab"; fi
+            # Keep the custom entry in its original environment, after MAILTO.
+            printf 'MAILTO=""\n15 3 * * * %s\n' "$command" > "$sandbox/custom-line"
+            cat "$sandbox/custom-line" >> "$tab"
+            cat "$sandbox/unrelated" "$sandbox/custom-line" > "$sandbox/custom"
+            if [ "$order" = custom-first ]; then echo "0 0 * * * $wrapper" >> "$tab"; fi
+            echo "20 2 * * * $ACME_HOME/acme.sh --cron --home $ACME_HOME >> /var/log/renew.log 2>&1" >> "$tab"
+            acme_migrate_nginx_install true
+            cmp "$sandbox/custom" "$tab"
+            acme_migrate_nginx_install true
+            cmp "$sandbox/custom" "$tab"
+            remove_acme_renew_cron "$wrapper"
+            { cat "$sandbox/unrelated"; echo 'MAILTO=""'; } > "$sandbox/after-remove"
+            cmp "$sandbox/after-remove" "$tab"
+        done
     done
     echo 'PASS: custom Bash launchers and log redirections survive deduplication and uninstall removes only managed jobs'
+
+    # Even at midnight a customized command outranks the generated line.
+    # Among custom entries, keep the first one.
+    printf '0 0 * * * %s >> /var/log/renew.log 2>&1\n' "$wrapper" > "$sandbox/midnight"
+    { echo "0 0 * * * $wrapper"; cat "$sandbox/midnight"; echo "@daily $wrapper"; } > "$tab"
+    acme_migrate_nginx_install true
+    cmp "$sandbox/midnight" "$tab"
+    echo 'PASS: the first custom job wins even with a midnight schedule'
 
     printf '  #15 3 * * * /bin/bash "%s" >> /var/log/renew.log 2>&1\n@daily backup\n' "$wrapper" > "$tab"
     cp "$tab" "$sandbox/paused"
@@ -231,6 +246,28 @@ EOF
     CF_FIXTURE_MODE=notdue renew_dns_ssl_command
     cmp "$sandbox/before-pause" "$sandbox/cron-writes"
     echo 'PASS: menu migration respects a manually commented DNS job'
+
+    # Rotate the credentials file while paused, then resume without a menu visit.
+    original_credentials="$ACME_DNS_CREDENTIALS"
+    ACME_DNS_CREDENTIALS="$sandbox/rotated credentials.env"
+    mv "$original_credentials" "$ACME_DNS_CREDENTIALS"
+    CF_FIXTURE_MODE=notdue renew_dns_ssl_command
+    grep -Fxq "$ACME_DNS_CREDENTIALS" "$APP_DIR/.dns01-credentials"
+    cmp "$sandbox/paused" "$tab"
+    cmp "$sandbox/before-pause" "$sandbox/cron-writes"
+    sed -i 's/^  #15/15/' "$tab"
+    : > "$CALLS"
+    CF_FIXTURE_MODE=notdue bash "$wrapper"
+    grep -q -- '--renew --ecc -d reality.example.com' "$CALLS"
+    cp "$sandbox/paused" "$tab"
+    mv "$ACME_DNS_CREDENTIALS" "$original_credentials"
+    ACME_DNS_CREDENTIALS="$original_credentials"
+    save_cloudflare_settings
+    acme_migrate_nginx_install true
+    cmp "$sandbox/paused" "$tab"
+    cmp "$sandbox/before-pause" "$sandbox/cron-writes"
+    CF_FIXTURE_MODE=notdue bash "$wrapper"
+    echo 'PASS: paused manual renewal and migration refresh credentials without editing cron'
 
     touch "$sandbox/fail-write"
     if setup_dns_auto_renewal reality.example.com 2>/dev/null; then exit 1; fi
