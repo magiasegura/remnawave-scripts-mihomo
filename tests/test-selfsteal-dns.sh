@@ -144,6 +144,63 @@ printf '0 1 * * * /root/another-job\n' > "$sandbox/crontab"
 crontab() {
     if [ "$1" = -l ]; then cat "$sandbox/crontab"; else cat > "$sandbox/crontab"; fi
 }
+# Match production strict mode. The enclosing subshell must not be in an
+# if/OR list: Bash would disable errexit for the success paths below.
+(
+    set -euo pipefail
+    wrapper="$APP_DIR/acme-renew.sh"
+    tab="$sandbox/strict-cron"
+    crontab() {
+        case "$1" in
+            -l) [ -f "$tab" ] || { echo 'no crontab for root' >&2; return 1; }
+                cat "$tab" ;;
+            -) [ ! -f "$sandbox/fail-write" ] || return 1
+               cat > "$tab"; echo written >> "$sandbox/cron-writes" ;;
+            -r) rm -f "$tab" ;;
+            *) return 1 ;;
+        esac
+    }
+    setup_ssl_auto_renewal true
+    grep -Fxq "0 0 * * * $wrapper" "$tab"
+    remove_acme_renew_cron "$wrapper"
+    [ ! -e "$tab" ]
+    : > "$tab"
+    setup_dns_auto_renewal reality.example.com
+    grep -Fxq "0 0 * * * $wrapper" "$tab"
+    echo 'PASS: strict mode schedules initial HTTP and DNS jobs with absent or empty crontab'
+
+    cat > "$sandbox/unrelated" <<EOF
+# 17 3 * * * $wrapper
+@daily cp $wrapper /backups
+0 3 * * * $wrapper.bak
+0 1 * * * "$ACME_HOME-staging"/acme.sh --cron --home "$ACME_HOME-staging"
+0 2 * * * "$ACME_HOME"/acme.sh --cron --home "$ACME_HOME-staging"
+@weekly echo "$ACME_HOME/acme.sh --cron --home $ACME_HOME"
+EOF
+    cp "$sandbox/unrelated" "$tab"
+    printf '1 2 * * * "%s"/acme.sh --cron --home "%s" > /dev/null 2>&1\n' "$ACME_HOME" "$ACME_HOME" >> "$tab"
+    setup_dns_auto_renewal reality.example.com
+    { cat "$sandbox/unrelated"; echo "0 0 * * * $wrapper"; } > "$sandbox/expected"
+    cmp "$sandbox/expected" "$tab"
+    remove_acme_renew_cron "$wrapper"
+    cmp "$sandbox/unrelated" "$tab"
+    echo 'PASS: installation and removal preserve backups, comments and other ACME homes'
+
+    load_function acme_migrate_nginx_install
+    id() { echo 0; }
+    echo 'SELF_STEAL_DOMAIN=reality.example.com' > "$APP_DIR/.env"
+    echo 'ACME_DNS_CREDENTIALS=/old/path' > "$wrapper"
+    touch "$sandbox/fail-write"
+    if acme_migrate_nginx_install true 2>/dev/null; then exit 1; fi
+    cmp "$sandbox/unrelated" "$tab"
+    rm "$sandbox/fail-write"
+    acme_migrate_nginx_install true
+    cmp "$sandbox/expected" "$tab"
+    cp "$sandbox/cron-writes" "$sandbox/before-retry"
+    acme_migrate_nginx_install true
+    cmp "$sandbox/before-retry" "$sandbox/cron-writes"
+    echo 'PASS: failed DNS migration retries scheduling and then becomes a no-op'
+)
 setup_dns_auto_renewal reality.example.com
 setup_dns_auto_renewal reality.example.com
 if [ "$(uname -s)" = Linux ]; then

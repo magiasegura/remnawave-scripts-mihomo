@@ -2,7 +2,7 @@
 
 # 🎭 Selfsteal — Caddy/Nginx для Reality
 
-[![Версия](https://img.shields.io/badge/selfsteal.sh-2.13.0-jm.2-blue.svg)](#-что-нового)
+[![Версия](https://img.shields.io/badge/selfsteal.sh-2.13.0-jm.3-blue.svg)](#-что-нового)
 [![Веб-сервер](https://img.shields.io/badge/Caddy_%7C_Nginx-supported-brightgreen.svg)](#-сравнение-caddy-vs-nginx)
 [![Шаблоны](https://img.shields.io/badge/шаблонов-11_AI--generated-purple.svg)](#-шаблоны-сайтов)
 [![Лицензия MIT](https://img.shields.io/badge/Лицензия-MIT-yellow.svg)](./LICENSE)
@@ -21,6 +21,7 @@
 
 | Версия | Главное |
 |---|---|
+| **2.13.0-jm.3** | Исправлена установка первого задания в пустой crontab. При повторном запуске меню Selfsteal восстанавливает пропущенное задание DNS-01 после ошибки записи. Задания резервного копирования и других каталогов ACME сохраняются. |
 | **2.13.0-jm.2** | При переходе на Cloudflare DNS-01 сохраняется продление других доменов. Сертификаты TLS-ALPN продолжают использовать прежний порт. При ошибке чтения crontab расписание остаётся без изменений. |
 | **2.13.0-jm.1** | Nginx без Cloudflare DNS-01: сертификат выпускается через HTTP-01 на :80 (при работающем Nginx — через webroot, без простоя), TLS-ALPN — только запасной вариант: `--alpn` больше не смешивается с `--standalone`, временный редирект 443 → 8443 помечается, проверяется и снимается даже при ошибке или прерывании. Продление идёт через webroot и само перезагружает Nginx, старые установки переводятся автоматически. Причина отказа Let's Encrypt выводится явно, полный лог — `/var/log/selfsteal-acme.log`; перебора портов и `--force` при ошибках аккаунта/DNS/лимитов больше нет. Порт 80, занятый чужим сервисом, останавливает установку Nginx с понятным сообщением ([#59](https://github.com/DigneZzZ/remnawave-scripts/issues/59)) |
 | **2.12.0-jm.1** | `install` без `--caddy`/`--nginx` спрашивает, какой веб-сервер ставить (Enter — Caddy). При уже установленном сервере установщик пропускает выбор. Флаги, `--force` и запуск без терминала работают как раньше ([#57](https://github.com/DigneZzZ/remnawave-scripts/issues/57)). Исправлен `selfsteal --help` / `-h` — падал с `show_help: command not found` |

@@ -7,9 +7,9 @@
 # ║  Author:  DigneZzZ (https://github.com/DigneZzZ)               ║
 # ║  License: MIT                                                  ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=2.13.0-jm.2
+# VERSION=2.13.0-jm.3
 
-SCRIPT_VERSION="2.13.0-jm.2"
+SCRIPT_VERSION="2.13.0-jm.3"
 
 # Handle @ prefix for consistency with other scripts
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -2445,28 +2445,36 @@ WRAPPER_EOF
     return 0
 }
 
-# Crontab text in, crontab text out: keep the first line running the wrapper
-# (a custom schedule survives), drop duplicates of it and acme.sh's own
-# `acme.sh --cron` job for this ACME_HOME (the wrapper runs it under the
-# lock), leave every other line - comments included - alone.
-crontab_with_wrapper() {
-    local current="$1" wrapper="$2"
-    {
-        [ -n "$current" ] && printf '%s\n' "$current"
-    } | awk -v w="$wrapper" -v h="$ACME_HOME" '
-        /^[ \t]*#/ { print; next }
-        index($0, w) { if (!kept) { print; kept = 1 }; next }
-        index($0, h) && $0 ~ /acme\.sh"? +--cron/ { next }
-        { print }
-        END { if (!kept) print "0 0 * * * " w }
+# Match only direct invocations. A path in an argument, a comment or a
+# different ACME home does not identify a job managed by this installation.
+filter_acme_crontab() {
+    local current="$1" wrapper="$2" action="$3"
+    printf '%s' "$current" | awk -v w="$wrapper" -v h="$ACME_HOME" -v action="$action" '
+        function unquote(s) {
+            gsub(/["\047]/, "", s)
+            return s
+        }
+        function end_of_job(i) {
+            # Allow the usual acme.sh output redirections and a trailing comment.
+            if ($i == ">" && $(i + 1) == "/dev/null") i += 2
+            else if ($i == ">/dev/null") i++
+            if ($i == "2>&1") i++
+            return i > NF || $i ~ /^#/
+        }
+        /^[ \t]*(#|$)/ || /^[ \t]*[A-Za-z_][A-Za-z_0-9]*[ \t]*=/ { print; next }
+        {
+            cmd = ($1 ~ /^@/) ? 2 : 6
+            if (unquote($cmd) == w && end_of_job(cmd + 1)) {
+                if (action == "install" && !kept) { print; kept = 1 }
+                next
+            }
+            if (action == "install" && unquote($cmd) == h "/acme.sh" &&
+                $(cmd + 1) == "--cron" && $(cmd + 2) == "--home" &&
+                unquote($(cmd + 3)) == h && end_of_job(cmd + 4)) next
+            print
+        }
+        END { if (action == "install" && !kept) print "0 0 * * * " w }
     '
-}
-
-crontab_without_wrapper() {
-    local current="$1" wrapper="$2"
-    {
-        [ -n "$current" ] && printf '%s\n' "$current"
-    } | awk -v w="$wrapper" '/^[ \t]*#/ || !index($0, w)'
 }
 
 # Only an explicitly absent crontab is safe to treat as empty. Keep
@@ -2504,7 +2512,7 @@ install_acme_renew_cron() {
         log_error "Could not write $wrapper"
         return 1
     fi
-    updated=$(crontab_with_wrapper "$current" "$wrapper") || return 1
+    updated=$(filter_acme_crontab "$current" "$wrapper" install) || return 1
     [ "$updated" = "$current" ] && return 0
     if ! printf '%s\n' "$updated" | crontab -; then
         log_error "Could not update the crontab"
@@ -2518,7 +2526,7 @@ remove_acme_renew_cron() {
     local wrapper="$1" current="" updated
     command -v crontab >/dev/null 2>&1 || return 0
     current=$(read_acme_crontab) || return 1
-    updated=$(crontab_without_wrapper "$current" "$wrapper") || return 1
+    updated=$(filter_acme_crontab "$current" "$wrapper" remove) || return 1
     [ "$updated" = "$current" ] && return 0
     if [ -n "$updated" ]; then
         printf '%s\n' "$updated" | crontab - || return 1
@@ -2586,14 +2594,16 @@ setup_ssl_auto_renewal() {
 # Nginx reload hook. Idempotent; quiet when nothing changes.
 acme_migrate_nginx_install() {
     [ "$(id -u)" = "0" ] || return 0
-    # Upgrade legacy single-domain DNS wrappers without touching ACME methods.
+    # A wrapper may already be current even if the previous crontab write
+    # failed. Reconcile both files on each visit for saved DNS installations.
     if [ "${ACME_DNS_PROVIDER:-}" = cloudflare ]; then
-        if [ -f "$APP_DIR/acme-renew.sh" ] && grep -q '^ACME_DNS_CREDENTIALS=' "$APP_DIR/acme-renew.sh" && ! grep -q '^DNS_DOMAIN=' "$APP_DIR/acme-renew.sh"; then
-            local dns_domain
-            dns_domain=$(sed -n 's/^SELF_STEAL_DOMAIN=//p' "$APP_DIR/.env") || return 1
-            [[ "$dns_domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]] || return 1
-            setup_dns_auto_renewal "$dns_domain" || return 1
-        fi
+        [ -f "$APP_DIR/.dns01-credentials" ] || return 0
+        local dns_domain ACME_DNS_CREDENTIALS
+        IFS= read -r ACME_DNS_CREDENTIALS < "$APP_DIR/.dns01-credentials" || return 1
+        [ -n "$ACME_DNS_CREDENTIALS" ] || return 1
+        dns_domain=$(sed -n 's/^SELF_STEAL_DOMAIN=//p' "$APP_DIR/.env") || return 1
+        [[ "$dns_domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]] || return 1
+        setup_dns_auto_renewal "$dns_domain" || return 1
         return 0
     fi
     local quiet="${1:-true}"
