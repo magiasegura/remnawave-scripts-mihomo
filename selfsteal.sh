@@ -7,9 +7,9 @@
 # ║  Author:  DigneZzZ (https://github.com/DigneZzZ)               ║
 # ║  License: MIT                                                  ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=2.13.0-jm.5
+# VERSION=2.13.0-jm.6
 
-SCRIPT_VERSION="2.13.0-jm.5"
+SCRIPT_VERSION="2.13.0-jm.6"
 
 # Handle @ prefix for consistency with other scripts
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -2468,7 +2468,10 @@ filter_acme_crontab() {
             else return ""
             if ($cmd == "/usr/bin/env" && $(cmd + 1) == "bash") cmd++
             if (unquote($cmd) ~ /^(\/(usr\/)?bin\/)?bash$/) cmd++
-            if (unquote($cmd) == w && redirects_only(cmd + 1)) return "wrapper"
+            if (unquote($cmd) == w && redirects_only(cmd + 1)) {
+                # A boot check neither satisfies nor pauses periodic renewal.
+                return ($1 == "@reboot" ? "boot" : "wrapper")
+            }
             if (unquote($cmd) == h "/acme.sh" && $(cmd + 1) == "--cron" &&
                 $(cmd + 2) == "--home" && unquote($(cmd + 3)) == h &&
                 redirects_only(cmd + 4)) return "native"
@@ -2484,6 +2487,10 @@ filter_acme_crontab() {
                     else active = 1
                 }
                 next
+            }
+            if (!commented && kind == "boot") {
+                if (action == "remove" || boot_kept) next
+                boot_kept = 1
             }
             # Keep each line in place: cron environment assignments affect
             # only the jobs below them. Prefer the first custom invocation.

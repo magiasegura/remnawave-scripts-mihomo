@@ -229,6 +229,46 @@ EOF
     done
     echo 'PASS: custom Bash launchers and log redirections survive deduplication and uninstall removes only managed jobs'
 
+    # Boot-time checks supplement the recurring schedule, regardless of order.
+    daily="0 0 * * * $wrapper"
+    boot="@reboot $wrapper"
+    for periodic in "$daily" "@daily $wrapper" "15 3 * * * $wrapper"; do
+        for order in boot-first periodic-first; do
+            if [ "$order" = boot-first ]; then
+                printf '%s\n' "$boot" "$periodic" > "$tab"
+            else
+                printf '%s\n' "$periodic" "$boot" > "$tab"
+            fi
+            cp "$tab" "$sandbox/with-boot"
+            acme_migrate_nginx_install true
+            cmp "$sandbox/with-boot" "$tab"
+        done
+    done
+    echo 'PASS: @reboot coexists with default and custom recurring schedules in either order'
+
+    printf '%s\n' '@reboot backup' "# @reboot $wrapper" > "$sandbox/boot-unrelated"
+    cp "$sandbox/boot-unrelated" "$tab"
+    boot="@reboot /bin/bash \"$wrapper\" >> /var/log/renew.log 2>&1"
+    printf '%s\n' "$boot" "$boot" >> "$tab"
+    { cat "$sandbox/boot-unrelated"; printf '%s\n' "$boot" "$daily"; } > "$sandbox/with-boot"
+    setup_ssl_auto_renewal true
+    cmp "$sandbox/with-boot" "$tab"
+    acme_migrate_nginx_install true
+    cmp "$sandbox/with-boot" "$tab"
+    remove_acme_renew_cron "$wrapper"
+    cmp "$sandbox/boot-unrelated" "$tab"
+    echo 'PASS: @reboot alone gets daily renewal, duplicates collapse and uninstall preserves unrelated jobs'
+
+    printf '%s\n' "$boot" "# $daily" > "$tab"
+    cp "$tab" "$sandbox/boot-paused"
+    acme_migrate_nginx_install true
+    cmp "$sandbox/boot-paused" "$tab"
+    echo "# $boot" > "$tab"
+    acme_migrate_nginx_install true
+    printf '%s\n' "# $boot" "$daily" > "$sandbox/boot-paused"
+    cmp "$sandbox/boot-paused" "$tab"
+    echo 'PASS: @reboot and recurring DNS jobs have independent pause states'
+
     # Even at midnight a customized command outranks the generated line.
     # Among custom entries, keep the first one.
     printf '0 0 * * * %s >> /var/log/renew.log 2>&1\n' "$wrapper" > "$sandbox/midnight"
