@@ -177,6 +177,15 @@ grep -q 'ssl_certificate.*fullchain.crt' "$APP_DIR/conf.d/selfsteal.conf"
 ! grep -q fixture-token "$APP_DIR/.env" "$APP_DIR/docker-compose.yml" "$APP_DIR/conf.d/selfsteal.conf"
 echo 'PASS: both Caddy and Nginx use issued certificates without embedding Cloudflare credentials in their configuration'
 
+load_function acme_migrate_nginx_install
+(
+    id() { echo 0; }
+    acme_lock() { echo 'FAIL: webroot migration started for DNS-01' >&2; exit 1; }
+    acme_migrate_nginx_install true
+)
+grep -q 'update_cloudflare_certificate_files' "$APP_DIR/acme-renew.sh"
+echo 'PASS: Nginx migration leaves Cloudflare DNS-01 renewal intact'
+
 for fn in issue_ssl_certificate renew_ssl_command reissue_cert_command; do load_function "$fn"; done
 issue_ssl_certificate reality.example.com "$APP_DIR/ssl" true > "$sandbox/result" 2>&1
 renew_ssl_command > "$sandbox/result" 2>&1

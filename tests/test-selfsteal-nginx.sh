@@ -42,6 +42,7 @@ docker() {
 
 curl() { printf 'SCRIPT_VERSION="%s"\n' "$SCRIPT_VERSION"; }
 check_running_as_root() { :; }
+acme_migrate_nginx_install() { :; }  # Covered by the ACME and DNS suites.
 check_for_updates_silent() { :; }
 clear() { :; }
 
